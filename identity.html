@@ -182,7 +182,7 @@
 
 <script>
 (() => {
-  const VERSION = 4;
+  const VERSION = 5;
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
   // ---------- constants ----------
@@ -312,7 +312,8 @@
       for (let i = 0; i < 130; i++) f[i] = Number.isFinite(all[i]) ? all[i] : 0;
       return f;
     }
-    return { features, handcrafted, grip, N: 130 };
+    const gripNodev = ch => grip(ch).filter((_, i) => !DEVICE_COLS.has(i));   // 70, also used per swipe
+    return { features, handcrafted, grip, gripNodev, N: 130 };
   })();
   // ===== FEATURES-END =====
 
@@ -724,7 +725,7 @@
       hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled };
     history.unshift(row); if (history.length > 200) history.pop();
     DB.set('history', history);
-    const learned = occ.enrolled > 0;
+    const learned = occ.enrolled > 0 || (occ.holder === 'other' && occ.elig > 0);   // new owner data, or someone else on this phone
     occ = null;
     renderTable();
     if (learned && readyToTrain().ok) train();
@@ -897,18 +898,24 @@
   function expertCard(name, v, sub, off) { return '<div class="expert' + (off ? ' off' : '') + '"><div class="top">' + name + '<span>' + fmt(v) + '</span></div><small>' + sub + '</small>' + bar(v) + '</div>'; }
   function render() {
     const walking = ctx === 'walk_held' || ctx === 'walk_swing';
-    const ch = chainLLR();
+    // verdict: the CURRENT pickup's own evidence decides; a put-down and pickup could be anyone, so earlier pickups are
+    // added only when they point the same way as this one (they can strengthen a verdict, never create one)
+    const cur = occ && (occ.n || occ.cn) && occ.fused != null ? occ.fused : null;
+    const prior = chain && occ && occ.chain === chain.id ? chain.done : 0;
+    const ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
     const who = userName || 'there';
     let title = 'Not sure it is you, ' + who, col = '#5E6B7C';
-    const noEvidence = ch == null || (chain && chain.n === 0 && (!occ || (occ.n === 0 && occ.cn === 0)));
     if (!running) title = userName ? 'Signed in as ' + userName : 'Tap Start';
     else if (!model) title = 'Learning you, ' + who;
-    else if (noEvidence) title = walking ? 'Walking: not scored yet' : 'Hold the phone still, ' + who;
+    else if (!occ) title = 'Pick the phone up, ' + who;
+    else if (ch == null) title = walking ? 'Walking: not scored yet' : 'Hold the phone still…';
     else if (ch >= DECIDE) { title = 'Hello, ' + who; col = '#2E8B57'; }
     else if (ch <= -DECIDE) { title = 'Impostor'; col = '#C8462B'; }
+    const odds = v => v >= 0 ? Math.min(9999, Math.exp(v)).toFixed(v > 4.6 ? 0 : 1) + ' to 1 for ' + who : Math.min(9999, Math.exp(-v)).toFixed(-v > 4.6 ? 0 : 1) + ' to 1 against';
     ui.verdict.textContent = title; ui.banner.style.background = col;
-    ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.') : ch == null ? '' : 'Evidence ' + fmt(ch) + ' over ' + ((chain ? chain.n : 0) + (occ ? 1 : 0)) + ' pickup(s)' +
-      (ch != null ? ', ' + (ch >= 0 ? Math.min(9999, Math.exp(ch)).toFixed(ch > 4.6 ? 0 : 1) + ' to 1 for the owner' : Math.min(9999, Math.exp(-ch)).toFixed(-ch > 4.6 ? 0 : 1) + ' to 1 against') : '');
+    ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.')
+      : ch == null ? (occ ? 'Judging whoever holds it now: needs about 5 s held still.' : '')
+      : 'This pickup ' + fmt(cur) + (ch !== cur ? ', with earlier pickups ' + fmt(ch) : '') + ': ' + odds(ch) + '.';
     const ns = nextStep();
     ui.nextTitle.textContent = ns.title;
     ui.nextSub.textContent = (ns.progText ? ns.progText + '. ' : '') + (ns.sub || '');
