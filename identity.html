@@ -97,6 +97,7 @@
   <div class="reading"><b id="rEnrol"></b><small>enrolled pickups</small></div>
   <div class="reading"><b id="rDays"></b><small>enrolled days</small></div>
   <div class="reading"><b id="rModel"></b><small>model</small></div>
+  <div class="reading"><b id="rCal"></b><small>rest calibration</small></div>
 </div>
 
 <h2>Experts (log-likelihood ratio, owner vs someone else)</h2>
@@ -146,7 +147,7 @@
 
 <script>
 (() => {
-  const VERSION = 1;
+  const VERSION = 2;
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
   // ---------- constants ----------
@@ -475,7 +476,7 @@
   // ---------- state ----------
   const $ = id => document.getElementById(id);
   const ui = { start: $('startBtn'), unlock: $('unlockBtn'), hand: $('handBtn'), banner: $('banner'), verdict: $('verdict'), verdictSub: $('verdictSub'),
-    rCtx: $('rCtx'), rOcc: $('rOcc'), rWin: $('rWin'), rEnrol: $('rEnrol'), rDays: $('rDays'), rModel: $('rModel'), experts: $('experts'),
+    rCtx: $('rCtx'), rOcc: $('rOcc'), rWin: $('rWin'), rEnrol: $('rEnrol'), rDays: $('rDays'), rModel: $('rModel'), rCal: $('rCal'), experts: $('experts'),
     hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), warn: $('warn'),
     occBody: document.querySelector('#occTable tbody'), winCsv: $('winCsvBtn'), smpCsv: $('smpCsvBtn'), occCsv: $('occCsvBtn'),
     cal: $('calBtn'), reg: $('regBtn'), bg: $('bgBtn'), bgFile: $('bgFile'), train: $('trainBtn'), diag: $('diag'), dataDiag: $('dataDiag'),
@@ -562,7 +563,8 @@
     const gn = Math.hypot(m[0], m[1], m[2]);
     if (Math.abs(m[2]) / (gn + 1e-9) > 0.9 && Math.hypot(...sd) < 0.15) {
       if (calMode && m[2] < 0) {   // told to lie face up, z reads negative: the accelerometer sign is the other way round
-        calib.accelSign *= -1; calib.restS = []; status('Accelerometer sign flipped (face-up check). Keep the phone still.'); return;
+        calib.accelSign *= -1; calib.restS = []; calStartN = 0; ui.cal.textContent = 'Calibrating 0 of 15 s';
+        status('Accelerometer sign flipped (face-up check). Keep the phone still for 15 s more.'); return;
       }
       calib.restS.push([gn, m[3], m[4], m[5]]);
       if (calib.restS.length > REST_KEEP_S) calib.restS.shift();
@@ -570,7 +572,8 @@
         const med = k => { const a = calib.restS.map(r => r[k]).sort((p, q) => p - q); return a[Math.floor(a.length / 2)]; };
         calib.gain = G / med(0); calib.bias = [med(1), med(2), med(3)];
       }
-      if (calMode && calib.restS.length - calStartN >= 15) { calMode = false; status('Rest calibration done: gain ' + calib.gain.toFixed(4) + '.'); }
+      if (calMode) ui.cal.textContent = 'Calibrating ' + Math.min(15, calib.restS.length - calStartN) + ' of 15 s';
+      if (calMode && calib.restS.length - calStartN >= 15) { calMode = false; ui.cal.textContent = 'Calibrated ✓'; status('Rest calibration done: gain ' + calib.gain.toFixed(4) + '.'); render(); }
       if (calib.restS.length % 10 === 0) DB.set('calib', calib);
     }
   }
@@ -845,6 +848,7 @@
     ui.verdictSub.textContent = running && !model ? (readyToTrain().ok ? (training ? 'Training now.' : 'Ready: it trains when you next put the phone down.') : 'Strong unlock, then hold the phone. Still needs ' + readyToTrain().why.join(', ') + '.') : ch == null ? '' : 'Evidence ' + fmt(ch) + ' over ' + ((chain ? chain.n : 0) + (occ ? 1 : 0)) + ' pickup(s)' +
       (ch != null ? ', ' + (ch >= 0 ? Math.min(9999, Math.exp(ch)).toFixed(ch > 4.6 ? 0 : 1) + ' to 1 for the owner' : Math.min(9999, Math.exp(-ch)).toFixed(-ch > 4.6 ? 0 : 1) + ' to 1 against') : '');
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
+    ui.rCal.textContent = calib.restS.length >= REST_MIN_S ? 'done ✓' : calib.restS.length + ' of ' + REST_MIN_S + ' s';
     ui.rOcc.textContent = occ ? Math.round(occ.held) + (occ.verified ? ' ✓' : '') : '';
     ui.rWin.textContent = occ ? occ.n || (occ.verified ? occ.enrolled : 0) : '';
     const occs = groupOcc(owner);
@@ -931,7 +935,8 @@
   ui.hand.addEventListener('click', () => { breakStream('handed over'); render(); });
   ui.hOwner.addEventListener('click', () => { if (holder !== 'owner') { holder = 'owner'; breakStream('holder changed'); } render(); });
   ui.hOther.addEventListener('click', () => { if (holder !== 'other') { holder = 'other'; breakStream('holder changed'); } render(); });
-  ui.cal.addEventListener('click', () => { calMode = true; calStartN = calib.restS.length; status('Lay the phone flat on a table, screen up, and leave it for 15 s.'); });
+  ui.cal.addEventListener('click', () => { calMode = true; calStartN = calib.restS.length; ui.cal.textContent = 'Calibrating 0 of 15 s';
+    status('Lay the phone flat on a table, screen up, and leave it for 15 s. The button counts the still seconds.'); });
   ui.reg.addEventListener('click', register);
   ui.bg.addEventListener('click', () => ui.bgFile.click());
   ui.bgFile.addEventListener('change', () => { importFiles([...ui.bgFile.files]).catch(err => status('Import failed: ' + err.message)); ui.bgFile.value = ''; });
