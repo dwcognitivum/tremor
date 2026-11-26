@@ -51,7 +51,11 @@
   .seg button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
   label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); flex: 1; min-width: 120px; }
   input[type=text] { font: inherit; font-size: 15px; padding: 9px 10px; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--panel); color: var(--ink); }
-  .status { font-size: 14px; color: var(--muted); min-height: 1.4em; }
+  .statusbox { background: var(--panel); border: 1.5px solid var(--rule); border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+  .runstate { font-size: 14px; font-weight: 600; color: var(--muted); }
+  .runstate.live { color: var(--good); }
+  .runstate.starting { color: var(--ink-2); }
+  .status { font-size: 15px; color: var(--ink); min-height: 1.4em; }
   .note { font-size: 12px; color: var(--muted); }
   .diag { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .warn { font-size: 13px; color: var(--mark); }
@@ -90,6 +94,12 @@
 
 <div class="banner" id="banner"><b id="verdict">Tap Start</b><span id="verdictSub"></span></div>
 
+<div class="statusbox" role="status" aria-live="polite">
+  <b class="runstate" id="runState">● Stopped</b>
+  <p class="status" id="status"></p>
+  <p class="warn" id="warn"></p>
+</div>
+
 <div class="readings">
   <div class="reading"><b id="rCtx"></b><small>context</small></div>
   <div class="reading"><b id="rOcc"></b><small>this pickup, s held</small></div>
@@ -112,9 +122,6 @@
   <label class="field">Owner code<input type="text" id="ownerCode" value="me" autocomplete="off" autocapitalize="off"></label>
   <label class="field">Other person's code<input type="text" id="otherCode" value="p1" autocomplete="off" autocapitalize="off"></label>
 </div>
-
-<p class="status" id="status"></p>
-<p class="warn" id="warn"></p>
 
 <h2>Pickups</h2>
 <div class="tablewrap"><table id="occTable"><thead><tr><th>time</th><th>held s</th><th>win</th><th>holder</th><th>hold</th><th>cont</th><th>fused</th><th>chain</th></tr></thead><tbody></tbody></table></div>
@@ -147,7 +154,7 @@
 
 <script>
 (() => {
-  const VERSION = 2;
+  const VERSION = 3;
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
   // ---------- constants ----------
@@ -477,7 +484,7 @@
   const $ = id => document.getElementById(id);
   const ui = { start: $('startBtn'), unlock: $('unlockBtn'), hand: $('handBtn'), banner: $('banner'), verdict: $('verdict'), verdictSub: $('verdictSub'),
     rCtx: $('rCtx'), rOcc: $('rOcc'), rWin: $('rWin'), rEnrol: $('rEnrol'), rDays: $('rDays'), rModel: $('rModel'), rCal: $('rCal'), experts: $('experts'),
-    hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), warn: $('warn'),
+    hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), runState: $('runState'), warn: $('warn'),
     occBody: document.querySelector('#occTable tbody'), winCsv: $('winCsvBtn'), smpCsv: $('smpCsvBtn'), occCsv: $('occCsvBtn'),
     cal: $('calBtn'), reg: $('regBtn'), bg: $('bgBtn'), bgFile: $('bgFile'), train: $('trainBtn'), diag: $('diag'), dataDiag: $('dataDiag'),
     delOwner: $('delOwnerBtn'), delBg: $('delBgBtn'), ver: $('ver'), signin: $('signin'), nameIn: $('nameIn'), signBtn: $('signBtn'), signOut: $('signOutBtn') };
@@ -535,6 +542,7 @@
     measuring = false; lastEvT = null; prev = null;
     status('Live. Delivered rate ' + rateHz + ' samples/s, resampled to 50.' + (rateHz < 45 ? ' Below 50: the 15 to 25 Hz content is missing, results will be worse.' : ''));
     ui.cal.disabled = false; ui.unlock.disabled = !cred; ui.hand.disabled = false;
+    render();
   }
 
   function onSample(t, raw, hasLin) {
@@ -848,6 +856,8 @@
     ui.verdictSub.textContent = running && !model ? (readyToTrain().ok ? (training ? 'Training now.' : 'Ready: it trains when you next put the phone down.') : 'Strong unlock, then hold the phone. Still needs ' + readyToTrain().why.join(', ') + '.') : ch == null ? '' : 'Evidence ' + fmt(ch) + ' over ' + ((chain ? chain.n : 0) + (occ ? 1 : 0)) + ' pickup(s)' +
       (ch != null ? ', ' + (ch >= 0 ? Math.min(9999, Math.exp(ch)).toFixed(ch > 4.6 ? 0 : 1) + ' to 1 for the owner' : Math.min(9999, Math.exp(-ch)).toFixed(-ch > 4.6 ? 0 : 1) + ' to 1 against') : '');
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
+    ui.runState.textContent = !running ? '● Stopped' : measuring ? '● Starting: measuring the sample rate' : '● Live · ' + rateHz + ' samples/s' + (training ? ' · training' : '');
+    ui.runState.className = 'runstate' + (!running ? '' : measuring ? ' starting' : ' live');
     ui.rCal.textContent = calib.restS.length >= REST_MIN_S ? 'done ✓' : calib.restS.length + ' of ' + REST_MIN_S + ' s';
     ui.rOcc.textContent = occ ? Math.round(occ.held) + (occ.verified ? ' ✓' : '') : '';
     ui.rWin.textContent = occ ? occ.n || (occ.verified ? occ.enrolled : 0) : '';
