@@ -194,7 +194,8 @@
 
 <script>
 (() => {
-  const VERSION = 6;
+  const VERSION = 7;
+  const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
   // ---------- constants ----------
@@ -207,6 +208,7 @@
   const MIN_OCC = 3, MIN_WIN = 12, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
   const DEFAULT_RHO = 0.7;                                    // holding vs continuity correlation until measured
   const DECIDE = Math.log(10);                                // verdict threshold on summed evidence
+  const RHO_SWIPE = 0.6;                                      // swipe vs holding evidence correlation used in fusion
   const LLR_CAP = 6;                                          // one pickup moves the evidence by at most ~400 to 1 (calibration extrapolates beyond that)
   const MAX_SAMPLES = 90000, MAX_ENROL = 6000;                // 30 min of samples in memory; enrolled windows kept
 
@@ -329,6 +331,88 @@
   })();
   // ===== FEATURES-END =====
 
+  // ===== SWIPE-BEGIN: plain-JS inference for the swipe detector and SwipeNet (weights from identity_swipe_models.json,
+  // batch norm folded into the convolutions) and the per-swipe features; parity: runs/identity_swipe_parity.json =====
+  const SWIPE = (() => {
+    const unb64f = s => { const b = Uint8Array.from(atob(s), c => c.charCodeAt(0)); return new Float32Array(b.buffer); };
+    // erf, Abramowitz and Stegun 7.1.26 (|error| < 1.5e-7): exact GELU as torch.nn.GELU()
+    function erf(x) { const s = x < 0 ? -1 : 1; x = Math.abs(x); const t = 1 / (1 + 0.3275911 * x);
+      return s * (1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x)); }
+    const gelu = x => 0.5 * x * (1 + erf(x / Math.SQRT2));
+    function conv(x, L, l) {   // x: Float32Array cin*L (channel-major) -> cout*Lo, then GELU. Input padded once, no branches inside.
+      const { cin, cout, k, stride, pad, W, B } = l, Lp = L + 2 * pad, Lo = Math.floor((Lp - k) / stride) + 1;
+      const xp = new Float32Array(cin * Lp);
+      for (let c = 0; c < cin; c++) xp.set(x.subarray(c * L, c * L + L), c * Lp + pad);
+      const y = new Float32Array(cout * Lo), acc = new Float32Array(Lo);
+      for (let o = 0; o < cout; o++) {
+        acc.fill(B[o]);
+        for (let c = 0; c < cin; c++) {
+          const wo = (o * cin + c) * k, xc = c * Lp;
+          for (let j = 0; j < k; j++) {
+            const w = W[wo + j], base = xc + j;
+            if (stride === 1) for (let t = 0; t < Lo; t++) acc[t] += w * xp[base + t];
+            else for (let t = 0, i = base; t < Lo; t++, i += stride) acc[t] += w * xp[i];
+          }
+        }
+        const yo = o * Lo;
+        for (let t = 0; t < Lo; t++) y[yo + t] = gelu(acc[t]);
+      }
+      return [y, Lo];
+    }
+    function build(spec) {
+      const layers = spec.layers.map(l => l.w ? { ...l, W: unb64f(l.w), B: unb64f(l.b) } : l);
+      return function forward(x, L) {   // x: Float32Array C*L
+        let C = layers[0].cin;
+        for (const l of layers) {
+          if (l.op === 'conv') { [x, L] = conv(x, L, l); C = l.cout; }
+          else if (l.op === 'maxpool2') { const Lo = Math.floor(L / 2), y = new Float32Array(C * Lo);
+            for (let c = 0; c < C; c++) for (let t = 0; t < Lo; t++) y[c * Lo + t] = Math.max(x[c * L + 2 * t], x[c * L + 2 * t + 1]); x = y; L = Lo; }
+          else if (l.op === 'globalmax' || l.op === 'globalmean') { const y = new Float32Array(C), mx = l.op === 'globalmax';
+            for (let c = 0; c < C; c++) { let m = mx ? -Infinity : 0; for (let t = 0; t < L; t++) { const v = x[c * L + t]; m = mx ? Math.max(m, v) : m + v; } y[c] = mx ? m : m / L; }
+            x = y; L = 1; }
+          else if (l.op === 'linear') { const y = new Float32Array(l.cout);
+            for (let o = 0; o < l.cout; o++) { let s = l.B[o]; for (let i = 0; i < l.cin; i++) s += l.W[o * l.cin + i] * x[i]; y[o] = s; } x = y; C = l.cout; }
+        }
+        return x;
+      };
+    }
+    let det = null, net = null, meta = null;
+    function load(json) {
+      meta = json; det = { f: build(json.detector), mu: json.detector.mu, sd: json.detector.sd, half: json.detector.half };
+      net = { f: build(json.swipenet), mu: json.swipenet.mu, sd: json.swipenet.sd, npre: json.swipenet.npre, nlen: json.swipenet.nlen };
+    }
+    // P(gesture) for the frame at index r of a 100 Hz buffer buf (array of 6-value samples): rows r-32 .. r+31
+    function pGesture(buf, r) {
+      const H = det.half, L = 2 * H, x = new Float32Array(12 * L);
+      for (let t = 0; t < L; t++) for (let c = 0; c < 6; c++) x[c * L + t] = (buf[r - H + t][c] - det.mu[c]) / det.sd[c];
+      for (let c = 0; c < 6; c++) for (let t = 0; t < L; t++) x[(6 + c) * L + t] = t ? x[c * L + t] - x[c * L + t - 1] : 0;
+      const z = det.f(x, L), m = Math.max(z[0], z[1], z[2]), e = [0, 1, 2].map(i => Math.exp(z[i] - m));
+      return e[2] / (e[0] + e[1] + e[2]);
+    }
+    // 264 features of the swipe with onset index o: hand (66), grip nodev (70; -1.28..+1.28 s averaged to 50 Hz), SwipeNet (128)
+    function features(buf, o, gripNodev) {
+      const PRE = 10, POST = 61, CTX = 128;
+      const hw = []; for (let t = -PRE; t < POST; t++) hw.push(buf[o + t]);
+      const out = [];
+      for (const f of ['mean', 'std', 'min', 'max']) for (let c = 0; c < 6; c++) {
+        const v = hw.map(s => s[c]), m = v.reduce((a, b) => a + b, 0) / v.length;
+        out.push(f === 'mean' ? m : f === 'std' ? Math.sqrt(v.reduce((a, b) => a + (b - m) ** 2, 0) / v.length) : f === 'min' ? Math.min(...v) : Math.max(...v));
+      }
+      for (let b = 0; b < 7; b++) for (let c = 0; c < 6; c++) { let s = 0; for (let t = 0; t < 10; t++) s += hw[b * 10 + t][c]; out.push(s / 10); }
+      const g = [[], [], [], [], [], []];
+      for (let t = -CTX; t < CTX; t += 2) for (let c = 0; c < 6; c++) g[c].push((buf[o + t][c] + buf[o + t + 1][c]) / 2);
+      out.push(...gripNodev(g));
+      const L = net.nlen, x = new Float32Array(6 * L);
+      for (let t = 0; t < L; t++) for (let c = 0; c < 6; c++) x[c * L + t] = (buf[o - net.npre + t][c] - net.mu[c]) / net.sd[c];
+      out.push(...net.f(x, L));
+      const f = new Float32Array(out.length);
+      for (let i = 0; i < out.length; i++) f[i] = Number.isFinite(out[i]) ? out[i] : 0;
+      return f;
+    }
+    return { load, pGesture, features, loaded: () => !!det, meta: () => meta };
+  })();
+  // ===== SWIPE-END =====
+
   // ---------- maths and training ----------
   // One self-contained function (no outside references) so its source can also start a Web Worker: training runs off the
   // page's main thread, and on the main thread only if a worker cannot be created.
@@ -425,15 +509,17 @@
     function groupOcc(rows) { const m = new Map(); for (const r of rows) { if (!m.has(r.occ)) m.set(r.occ, { person: r.person, occ: r.occ, t: r.t, f: [] }); m.get(r.occ).f.push(r.f); } return [...m.values()]; }
 
     // full training: the final model plus calibration by leaving one pickup out (impostors: background people not in training)
-    function trainAll(owner, bg, prev, progress) {
-      const t0 = Date.now(), r = rng(7), occs = groupOcc(owner).sort((a, b) => b.t - a.t).slice(0, MAX_CV_OCC);
+    function trainAll(owner, bg, prev, progress, opts) {
+      opts = opts || {};
+      const cvNeg = opts.cvNeg || CV_NEG, maxNeg = opts.maxNeg || MAX_NEG, cont = opts.cont !== false;
+      const t0 = Date.now(), r = rng(7), occs = groupOcc(owner).sort((a, b) => b.t - a.t).slice(0, opts.maxCvOcc || MAX_CV_OCC);
       const warm = prev && prev.w ? prev : null;
       let iters = 0, fits = 0;
       const fit = (pos, neg, wm) => { const m = trainPerson(pos, neg, wm); iters += m.iters; fits++; return m; };
       const people = [...new Set(bg.map(x => x.person))].sort();
       const half = [new Set(people.filter((_, i) => i % 2 === 0)), new Set(people.filter((_, i) => i % 2 === 1))];
       const bgOcc = [groupOcc(bg.filter(x => half[0].has(x.person))), groupOcc(bg.filter(x => half[1].has(x.person)))];
-      const negOf = h => sample(bg.filter(x => half[h].has(x.person)).map(x => x.f), CV_NEG, r);
+      const negOf = h => sample(bg.filter(x => half[h].has(x.person)).map(x => x.f), cvNeg, r);
       const prefixes = (scores, add) => { let s = 0; for (let k = 1; k <= scores.length; k++) { s += scores[k - 1]; if (KS.includes(k) || k === scores.length) add(s / k, k); } };
       const hRows = [], cRows = [], pairs = [];
       for (let j = 0; j < occs.length; j++) {
@@ -445,7 +531,7 @@
         prefixes(gen, (s, k) => hRows.push({ s, k, y: 1 }));
         const impScores = imp.map(o => o.f.map(x => score(m, x)));
         for (const sc of impScores) prefixes(sc, (s, k) => hRows.push({ s, k, y: 0 }));
-        if (occs[j].f.length > SNAP_WIN) {   // continuity: snapshot from the pickup's first windows, scored on its rest
+        if (cont && occs[j].f.length > SNAP_WIN) {   // continuity: snapshot from the pickup's first windows, scored on its rest
           const sm = fit(occs[j].f.slice(0, SNAP_WIN), neg, null);
           const g2 = occs[j].f.slice(SNAP_WIN).map(x => score(sm, x)), gh = gen.slice(SNAP_WIN);
           prefixes(g2, (s, k) => { cRows.push({ s, k, y: 1 }); pairs.push({ k, y: 1, c: s, h: gh.slice(0, k).reduce((a, b) => a + b, 0) / k }); });
@@ -461,7 +547,7 @@
       }
       const at = k => eer(hRows.filter(q => q.y && q.k === k).map(q => q.s), hRows.filter(q => !q.y && q.k === k).map(q => q.s));
       progress('final model');
-      const fm = fit(owner.map(x => x.f), sample(bg.map(x => x.f), MAX_NEG, r), warm);
+      const fm = fit(owner.map(x => x.f), sample(bg.map(x => x.f), maxNeg, r), warm);
       return { mu: fm.mu, sd: fm.sd, w: fm.w, b: fm.b, calib: hc, ccalib: cc, rho, eer1: at(1), eer4: at(4),
         nOcc: groupOcc(owner).length, nWin: owner.length, nBg: people.length, trainedAt: Date.now(),
         trainMs: Date.now() - t0, fits, itersPerFit: fits ? iters / fits : 0, warm: !!warm };
@@ -475,7 +561,7 @@
   // training jobs go to a Web Worker built from mathsLib's own source; the main thread is the fallback
   const WORKER_SRC = 'const M = (' + mathsLib.toString() + ')();\n' +
     'onmessage = e => { const { id, job, args } = e.data;\n' +
-    '  try { const out = job === "train" ? M.trainAll(args.owner, args.bg, args.prev, p => postMessage({ id, progress: p })) : M.trainSnapshot(args.pos, args.neg);\n' +
+    '  try { const out = job === "train" ? M.trainAll(args.owner, args.bg, args.prev, p => postMessage({ id, progress: p }), args.opts) : M.trainSnapshot(args.pos, args.neg);\n' +
     '        postMessage({ id, out }); }\n' +
     '  catch (err) { postMessage({ id, error: String(err && err.message || err) }); } };';
   let worker = null, jobSeq = 0;
@@ -496,7 +582,7 @@
   function runJob(job, args, progress) {
     const w = getWorker();
     if (!w) return new Promise(res => setTimeout(res, 0)).then(() =>   // fallback: same code on the main thread
-      job === 'train' ? M.trainAll(args.owner, args.bg, args.prev, progress || (() => {})) : M.trainSnapshot(args.pos, args.neg));
+      job === 'train' ? M.trainAll(args.owner, args.bg, args.prev, progress || (() => {}), args.opts) : M.trainSnapshot(args.pos, args.neg));
     return new Promise((res, rej) => { const id = ++jobSeq; jobs.set(id, { res, rej, progress }); w.postMessage({ id, job, args }); });
   }
 
@@ -569,8 +655,14 @@
       ...(hasLin ? [la.x, la.y, la.z] : [0, 0, 0])] };
     if (!prev || t - prev.t > MAX_GAP_S || t <= prev.t) {
       if (prev && t - prev.t > 1) breakStream('gap of ' + (t - prev.t).toFixed(1) + ' s in the motion data');
-      segBuf = null; ctxBuf = null; prev = cur; gridT = t; return;
+      segBuf = null; ctxBuf = null; prev = cur; gridT = t; grid100T = t; swipeFlush(true); return;
     }
+    while (grid100T <= t) {   // 10 ms grid for the swipe expert (calibrated, as its training data)
+      const a = (grid100T - prev.t) / (t - prev.t);
+      for (let k = 0; k < 6; k++) { const x = prev.v[k] + a * (cur.v[k] - prev.v[k]); swChunk.push(k < 3 ? x * calib.gain : x - calib.bias[k - 3]); }
+      grid100T += 0.01;
+    }
+    swipeFlush(false);
     while (gridT <= t) {   // linear interpolation onto the 20 ms grid
       const a = (gridT - prev.t) / (t - prev.t), v = prev.v.map((x, i) => x + a * (cur.v[i] - x));
       onSample(gridT, v, cur.hasLin && prev.hasLin);
@@ -728,22 +820,22 @@
   function startOccasion(wall) {
     if (!chain || lastPutDown === null || wall - lastPutDown > CHAIN_RESET_S * 1000) newChain();
     occ = { id: 'o' + wall, chain: chain.id, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, elig: 0, sum: 0, hold: null, snapWin: [], snap: null, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0 };
+      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, snapWin: [], snap: null, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0 };
   }
   function endOccasion(wall) {
     if (!occ) return;
     occ.end = wall; lastPutDown = wall;
     chain.done += occ.fused || 0; chain.n++;
     const row = { id: occ.id, start: occ.start, held: occ.held, n: occ.n, holder: occ.holder, person: occ.person, verified: occ.verified,
-      hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled };
+      hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled, swipes: occ.swSeen, swipe: occ.swipe };
     history.unshift(row); if (history.length > 200) history.pop();
     DB.set('history', history);
-    const learned = occ.enrolled > 0 || (occ.holder === 'other' && occ.elig > 0);   // new owner data, or someone else on this phone
+    const learned = occ.enrolled > 0 || occ.swEnrolled > 0 || (occ.holder === 'other' && (occ.elig > 0 || occ.swSeen > 0));   // new owner data, or someone else on this phone
     const ended = occ;
     occ = null;
     if (test) testPickupEnded(ended);
     renderTable();
-    if (learned && readyToTrain().ok) train();
+    if (learned) train(false);
   }
   function breakStream(why) {   // lost track of the phone: end the pickup and start the evidence afresh
     if (occ) endOccasion(Date.now());
@@ -768,7 +860,7 @@
       if (model) { row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrOf(model.calib, occ.sum / occ.n, occ.n); }
       if (occ.verified && !occ.snap && occ.snapWin.length < SNAP_WIN) { occ.snapWin.push(f); if (occ.snapWin.length === SNAP_WIN) buildSnapshot(occ); }
       else if (occ.snap) { row.cs = score(occ.snap, f); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrOf(model.ccalib, occ.csum / occ.cn, occ.cn) : null; }
-      occ.fused = fuse(occ.hold, occ.cont);
+      occ.fused = fuse(occ.hold, occ.cont, occ.swipe);
     }
     row.hold = occ ? occ.hold : null; row.cont = occ ? occ.cont : null; row.fused = occ ? occ.fused : null; row.chainLLR = chainLLR();
     winLog.push(row); if (winLog.length > 2000) winLog.shift();
@@ -776,11 +868,14 @@
     render();
   }
   const cap = v => Math.max(-LLR_CAP, Math.min(LLR_CAP, v));
-  function fuse(h, c) {
-    if (h == null && c == null) return null;
-    if (h == null) return cap(c); if (c == null) return cap(h);
-    const rho = model && model.rho != null ? model.rho : DEFAULT_RHO;
-    return cap((h + c) / (1 + Math.max(0, Math.min(0.95, rho))));
+  // experts overlap (same hand, same phone), so correlated evidence is discounted: holding + continuity by their measured
+  // correlation, then swipes by RHO_SWIPE (grip vs swipe evidence correlated 0.55-0.71 in the research)
+  function fuse(h, c, s) {
+    let hc = null;
+    if (h != null && c != null) { const rho = model && model.rho != null ? model.rho : DEFAULT_RHO; hc = (h + c) / (1 + Math.max(0, Math.min(0.95, rho))); }
+    else hc = h != null ? h : c;
+    if (s == null) return hc == null ? null : cap(hc);
+    return cap(hc == null ? s : (hc + s) / (1 + RHO_SWIPE));
   }
   const chainLLR = () => chain ? chain.done + (occ && occ.chain === chain.id ? (occ.fused || 0) : 0) : null;
   function trimOwner() {
@@ -796,6 +891,80 @@
     } catch (err) { status('Snapshot failed: ' + err.message); }
   }
 
+  // ---------- swipe and scroll expert: detector + features in their own worker, per-person model as for holding ----------
+  const N_SWIPE = 264, MIN_SWIPES = 15, MAX_SWIPES = 6000;
+  const SWIPE_TRAIN = { cont: false, cvNeg: 800, maxNeg: 2000, maxCvOcc: 8 };   // 264 features: smaller samples keep training to seconds
+  let swipeModels = null, swModel = null, ownerSw = [], bgSw = [], swWorker = null, swWorkerOk = true, grid100T = null, swChunk = [], swIdx = 0;
+  // runs in the swipe worker: 100 Hz samples in, detected swipes (onset index + 264 features) out
+  function swipeWorkerMain() {
+    const STEP = 4, H = 32, CTX = 128, KEEP = 700;   // detector every 40 ms (as good as 20 ms on Oxford), smoothed over 3 frames = 120 ms
+    let buf = [], base = 0, next = null, ps = [], open = null, pending = [], thr = 0.9;
+    const finalize = sg => { if (sg && sg.s1 - sg.s0 >= 8) pending.push(sg.s0); };
+    function frame(r, on) {   // streaming version of hmog_gesturedet.segments: gaps <= 100 ms merged, kept if >= 80 ms
+      if (on) { if (open && r - open.s1 <= 10) open.s1 = r; else { finalize(open); open = { s0: r, s1: r }; } }
+      else if (open && r - open.s1 > 10) { finalize(open); open = null; }
+    }
+    function reset(i0) { buf = []; base = i0; next = null; ps = []; open = null; pending = []; }
+    self.onmessage = e => {
+      const m = e.data;
+      if (m.type === 'load') { try { SWIPE.load(m.models); thr = m.models.threshold || 0.9; } catch (err) { postMessage({ type: 'error', error: String(err) }); } return; }
+      if (m.type === 'reset') { reset(m.i0); return; }
+      if (!SWIPE.loaded()) return;
+      if (!buf.length || m.i0 !== base + buf.length) reset(m.i0);
+      for (let k = 0; k < m.n; k++) buf.push(m.data.subarray(k * 6, k * 6 + 6));
+      const end = base + buf.length;
+      if (next === null) next = base + H;
+      while (next + H <= end) {
+        const r = next; next += STEP;
+        const p = m.allow ? SWIPE.pGesture(buf.slice(r - H - base, r + H - base), H) : 0;
+        ps.push([r, p]);
+        if (ps.length >= 3) { const [a, b, c] = ps.slice(-3); frame(b[0], (a[1] + b[1] + c[1]) / 3 >= thr); }
+        if (ps.length > 3) ps.shift();
+      }
+      while (pending.length && pending[0] + CTX <= end) {
+        const o = pending.shift();
+        if (o - CTX >= base) { const f = SWIPE.features(buf.slice(o - CTX - base, o + CTX - base), CTX, FEAT.gripNodev); postMessage({ type: 'swipe', o, f }, [f.buffer]); }
+      }
+      let keepFrom = end - KEEP;
+      if (open) keepFrom = Math.min(keepFrom, open.s0 - CTX - 2);
+      if (pending.length) keepFrom = Math.min(keepFrom, pending[0] - CTX - 2);
+      if (keepFrom > base) { buf = buf.slice(keepFrom - base); base = keepFrom; }
+    };
+  }
+  function startSwipeWorker() {
+    if (swWorker || !swipeModels) return;
+    try {
+      const part = (a, b) => PAGE_SRC.slice(PAGE_SRC.indexOf(a), PAGE_SRC.indexOf(b));
+      const src = part('// ===== FEATURES-BEGIN', '// ===== FEATURES-END') + '\n' + part('// ===== SWIPE-BEGIN', '// ===== SWIPE-END') + '\n(' + swipeWorkerMain.toString() + ')();';
+      swWorker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      swWorker.onmessage = e => { if (e.data.type === 'swipe') onSwipe(e.data.o, e.data.f); else if (e.data.type === 'error') { swWorkerOk = false; status('Swipe models: ' + e.data.error); } };
+      swWorker.onerror = e => { swWorkerOk = false; status('Swipe detector stopped: ' + (e.message || 'error')); };
+      swWorker.postMessage({ type: 'load', models: swipeModels });
+    } catch (err) { swWorkerOk = false; status('Swipe detector could not start: ' + err.message); }
+  }
+  // send the 100 Hz samples in ~100 ms chunks; detection only while the phone is in hand and not walking
+  function swipeFlush(gap) {
+    if (gap) { swChunk = []; if (swWorker) swWorker.postMessage({ type: 'reset', i0: swIdx }); return; }
+    if (swChunk.length < 60 || !swWorker) { if (!swWorker) swChunk = []; return; }
+    const data = Float32Array.from(swChunk), n = data.length / 6;
+    const allow = !!occ && !['walk_held', 'walk_swing', 'surface', 'vehicle'].includes(ctx);
+    swWorker.postMessage({ type: 'samples', i0: swIdx, n, data, allow }, [data.buffer]);
+    swIdx += n; swChunk = [];
+  }
+  function onSwipe(o, f) {
+    if (!occ) return;
+    occ.swSeen++;
+    const rec = { person: personCode(), occ: occ.id, t: Date.now(), f };
+    if (holder === 'owner' && occ.verified) {
+      ownerSw.push(rec); DB.addWins([{ kind: 'owner_swipe', ...rec }]); occ.swEnrolled++;
+      if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); DB.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
+    }
+    if (holder === 'other') { bgSw.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_swipe', src: 'this phone', ...rec }]); }
+    if (swModel) { occ.swsum += score(swModel, f); occ.swn++; occ.swipe = swModel.calib ? llrOf(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; }
+    occ.fused = fuse(occ.hold, occ.cont, occ.swipe);
+    render();
+  }
+
   // ---------- training (runs in the worker) ----------
   function readyToTrain() {
     const occs = groupOcc(owner), people = new Set(bg.map(r => r.person)).size;
@@ -805,22 +974,32 @@
     if (people < MIN_BG_PEOPLE) why.push('background from at least ' + MIN_BG_PEOPLE + ' other people');
     return { ok: !why.length, why };
   }
+  function swipeReady() {
+    const occs = groupOcc(ownerSw), people = new Set(bgSw.map(r => r.person)).size;
+    return swipeModels && occs.length >= MIN_OCC && ownerSw.length >= MIN_SWIPES && people >= MIN_BG_PEOPLE;
+  }
   let retrainPending = false;
-  async function train() {
+  async function train(manual = true) {
     const rd = readyToTrain();
-    if (!rd.ok) { status('Not ready to train: needs ' + rd.why.join(', ') + '.'); return; }
+    if (!rd.ok && !swipeReady()) { if (manual) status('Not ready to train: needs ' + rd.why.join(', ') + '.'); return; }
     if (training) { retrainPending = true; return; }   // new data arrived mid-training: train again when this one ends
     training = true; render();
     try {
+      if (swipeReady()) {
+        const so = await runJob('train', { owner: ownerSw, bg: bgSw, prev: swModel, opts: SWIPE_TRAIN }, p => status('Training swipes in the background: ' + p + '.'));
+        swModel = so; await DB.set('swModel', swModel);
+      }
+      if (!rd.ok) throw new Error('holding model not ready: needs ' + rd.why.join(', '));
       const out = await runJob('train', { owner, bg, prev: model }, p => status('Training in the background: ' + p + '.'));
       model = out;
       await DB.set('model', model);
       status('Trained on ' + model.nWin + ' windows from ' + model.nOcc + ' pickups against ' + model.nBg + ' other people in ' +
         (model.trainMs / 1000).toFixed(1) + ' s (' + model.fits + ' fits, ' + model.itersPerFit.toFixed(1) + ' Newton steps each' + (model.warm ? ', warm start' : '') + ').' +
-        (model.eer4 != null ? ' Estimated error at 20 s held: ' + (100 * model.eer4).toFixed(1) + '% (equal error).' : '') + (model.calib ? '' : ' Calibration failed: too few pickups.'));
-    } catch (err) { status('Training failed: ' + err.message); }
+        (model.eer4 != null ? ' Estimated error at 20 s held: ' + (100 * model.eer4).toFixed(1) + '% (equal error).' : '') + (model.calib ? '' : ' Calibration failed: too few pickups.') +
+        (swModel ? ' Swipes: ' + swModel.nWin + ' from ' + swModel.nOcc + ' pickups' + (swModel.calib ? '' : ', calibration not yet') + '.' : ''));
+    } catch (err) { status('Training: ' + err.message + (swModel ? ' (swipe model updated).' : '.')); }
     training = false; render();
-    if (retrainPending) { retrainPending = false; train(); }
+    if (retrainPending) { retrainPending = false; train(false); }
   }
 
   // ---------- strong unlock (WebAuthn platform authenticator, verified on this phone only) ----------
@@ -860,9 +1039,14 @@
       const rows = [];
       if (file.name.endsWith('.json')) {
         const j = JSON.parse(text);
-        if (j.format !== 'tremor-identity-background' || j.n_features !== FEAT.N) { status(file.name + ': not a background file for 130 features.'); continue; }
+        if (j.format === 'tremor-identity-swipe-models') {
+          swipeModels = j; await DB.set('swipeModels', j); startSwipeWorker(); status('Swipe models loaded.'); render(); continue;
+        }
+        const kind = j.format === 'tremor-identity-swipe-background' ? 'bg_swipe' : j.format === 'tremor-identity-background' ? 'bg' : null;
+        const nf = kind === 'bg_swipe' ? N_SWIPE : FEAT.N;
+        if (!kind || j.n_features !== nf) { status(file.name + ': not a background or swipe-model file for this page.'); continue; }
         const all = new Float32Array(unb64(j.f).buffer);
-        for (let i = 0; i < j.person.length; i++) rows.push({ kind: 'bg', src: j.source || file.name, person: String(j.person[i]), occ: String(j.occ[i]), t: 0, f: all.slice(i * FEAT.N, (i + 1) * FEAT.N) });
+        for (let i = 0; i < j.person.length; i++) rows.push({ kind, src: j.source || file.name, person: String(j.person[i]), occ: String(j.occ[i]), t: 0, f: all.slice(i * nf, (i + 1) * nf) });
       } else {   // a windows CSV saved by this page on any phone: held windows of anyone but this phone's owner
         const lines = text.trim().split(/\r?\n/), head = lines[0].split(','), col = n => head.indexOf(n), f0 = col('f0');
         if (f0 < 0) { status(file.name + ': no feature columns.'); continue; }
@@ -873,9 +1057,9 @@
           rows.push({ kind: 'bg', src: file.name, person: v[col('person')] + '@' + file.name, occ: v[col('occasion')] + '@' + file.name, t: 0, f: Float32Array.from(v.slice(f0, f0 + FEAT.N), Number) });
         }
       }
-      await DB.addWins(rows); for (const r of rows) bg.push(r); added += rows.length;
+      await DB.addWins(rows); for (const r of rows) (r.kind === 'bg_swipe' ? bgSw : bg).push(r); added += rows.length;
     }
-    status('Background: added ' + added + ' windows.'); render();
+    if (added) status('Background: added ' + added + ' windows or swipes.'); render();
   }
 
   // ---------- guided test: you, someone else three times, you again; verdicts recorded per pickup ----------
@@ -967,7 +1151,7 @@
     const walking = ctx === 'walk_held' || ctx === 'walk_swing';
     // verdict: the CURRENT pickup's own evidence decides; a put-down and pickup could be anyone, so earlier pickups are
     // added only when they point the same way as this one (they can strengthen a verdict, never create one)
-    const cur = occ && (occ.n || occ.cn) && occ.fused != null ? occ.fused : null;
+    const cur = occ && (occ.n || occ.cn || occ.swn) && occ.fused != null ? occ.fused : null;
     const prior = chain && occ && occ.chain === chain.id ? chain.done : 0;
     const ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
     const who = userName || 'there';
@@ -990,7 +1174,8 @@
     ui.nextBtn.hidden = !ns.btn; if (ns.btn) { ui.nextBtn.textContent = ns.btn[0]; nextAction = ns.btn[1]; }
     const nOcc = groupOcc(owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
     ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
-      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (model && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : ''));
+      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (model && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : '')) +
+      (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '');
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
     ui.runState.textContent = !running ? '● Stopped' : measuring ? '● Starting: measuring the sample rate' : '● Live · ' + rateHz + ' samples/s' + (training ? ' · training' : '');
     ui.runState.className = 'runstate' + (!running ? '' : measuring ? ' starting' : ' live');
@@ -1008,7 +1193,9 @@
       expertCard('Continuity since unlock', occ ? occ.cont : null, cSub, !(occ && occ.snap)) +
       expertCard('This pickup, fused', occ ? occ.fused : null, 'Holding and continuity, correlation ' + ((model && model.rho != null ? model.rho : DEFAULT_RHO).toFixed(2)) + ' removed', !occ || occ.fused == null) +
       expertCard('Gait', null, walking ? 'Walking now: gait expert not in this build (needs the 60 Hz check)' : 'Not in this build (needs the 60 Hz check)', true) +
-      expertCard('Swipes', null, 'Not in this build (needs the 60 Hz check)', true);
+      expertCard('Swipes and scrolls', occ ? occ.swipe : null, !swipeModels ? 'Load the swipe models file (Setup) to turn this on' : !swWorkerOk ? 'Swipe detector could not start in this browser'
+        : !swModel ? 'Learning: ' + ownerSw.length + ' of ' + MIN_SWIPES + ' swipes from confirmed pickups (' + groupOcc(ownerSw).length + ' of ' + MIN_OCC + ' pickups)'
+        : occ ? occ.swSeen + ' swipe(s) or scroll(s) this pickup' : 'Scores swipes and scrolls while the phone is in hand', !(occ && occ.swipe != null));
     ui.hOwner.setAttribute('aria-pressed', String(holder === 'owner')); ui.hOther.setAttribute('aria-pressed', String(holder === 'other'));
     ui.train.disabled = training || !readyToTrain().ok;
     ui.testBtn.disabled = !running || measuring || !model; ui.testBtn.textContent = test ? 'Stop the test' : 'Run a test';
@@ -1017,7 +1204,8 @@
       ', accel gain ' + calib.gain.toFixed(4) + ', gyro bias ' + calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (calib.accelSign > 0 ? '+' : '−') +
       ', gyro sign ' + (calib.gyroSign > 0 ? '+' : '−') + (gyroCorr != null ? ' (agreement ' + gyroCorr.toFixed(2) + ')' : '') + '. Passkey ' + (cred ? 'registered' : 'none') + '.';
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = 'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
+    ui.dataDiag.textContent = 'Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
+      'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     const local = bg.filter(r => r.src === 'this phone').length;
     ui.warn.textContent = bg.length && local < 50 ? 'The background has little or no data from other people on this phone, so the model can partly learn the phone rather than you: an impostor on this phone may score too high. Record a few people with Someone else selected.' : '';
@@ -1048,8 +1236,8 @@
       ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8]].join(','))]);
   }
   function saveOccasions() {
-    download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr',
-      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain)].join(','))]);
+    download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr',
+      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe)].join(','))]);
   }
 
   // ---------- controls ----------
@@ -1091,14 +1279,14 @@
   ui.reg.addEventListener('click', register);
   ui.bg.addEventListener('click', () => ui.bgFile.click());
   ui.bgFile.addEventListener('change', () => { importFiles([...ui.bgFile.files]).catch(err => status('Import failed: ' + err.message)); ui.bgFile.value = ''; });
-  ui.train.addEventListener('click', train);
+  ui.train.addEventListener('click', () => train(true));
   ui.winCsv.addEventListener('click', saveWindows);
   ui.smpCsv.addEventListener('click', saveSamples);
   ui.occCsv.addEventListener('click', saveOccasions);
   ui.delOwner.addEventListener('click', async () => { if (!confirm('Delete your enrolled windows, the model and the pickup history from this phone?')) return;
-    await DB.deleteWins(r => r.kind === 'owner'); owner = []; model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
+    await DB.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe'); owner = []; ownerSw = []; swModel = null; await DB.set('swModel', null); model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
   ui.delBg.addEventListener('click', async () => { if (!confirm('Delete all background windows (including people recorded on this phone)?')) return;
-    await DB.deleteWins(r => r.kind === 'bg'); bg = []; render(); status('Background deleted.'); });
+    await DB.deleteWins(r => r.kind === 'bg' || r.kind === 'bg_swipe'); bg = []; bgSw = []; render(); status('Background deleted.'); });
   document.addEventListener('visibilitychange', () => { if (document.hidden && running) { breakStream('page hidden'); prev = null; } });
   for (const el of [ui.ownerCode, ui.otherCode]) el.addEventListener('change', () => DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]));
   // fake sign-in: a name for the greeting only; the motion model is what decides
@@ -1116,12 +1304,14 @@
   (async () => {
     ui.ver.textContent = 'v' + VERSION;
     try {
-      const [c, cr, m, h, codes, wins, nm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name')]);
+      const [c, cr, m, h, codes, wins, nm, sm, swm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel')]);
+      swipeModels = sm || null; swModel = swm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
       if (c) calib = { ...calib, ...c };
       cred = cr || null; model = m || null; history = h || [];
       if (codes) { ui.ownerCode.value = codes[0]; ui.otherCode.value = codes[1]; }
-      for (const w of wins || []) (w.kind === 'owner' ? owner : bg).push(w);
+      for (const w of wins || []) ({ owner, bg, owner_swipe: ownerSw, bg_swipe: bgSw })[w.kind || 'bg'].push(w);
+      ownerSw.sort((a, b) => a.t - b.t);
       owner.sort((a, b) => a.t - b.t);
     } catch (err) { status('Storage unavailable: ' + err.message); }
     ui.signin.hidden = !!userName;
