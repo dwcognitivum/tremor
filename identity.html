@@ -194,7 +194,7 @@
 
 <script>
 (() => {
-  const VERSION = 7;
+  const VERSION = 8;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1115,6 +1115,7 @@
 
   // ---------- next step: one plain instruction for what to do now ----------
   const HOLD_TARGET = 6;   // still windows asked for per pickup (~30 s)
+  const SWIPE_TARGET = 5;  // or this many detected swipes
   let nextAction = null;
   function nextStep() {
     const rd = readyToTrain(), heldS = occ ? Math.round(occ.elig * WIN / FS) : 0;
@@ -1131,11 +1132,15 @@
     if (!occ) return model ? { title: 'Pick the phone up and hold it still', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
       : { title: 'Pick the phone up', sub: 'Then tap Strong unlock. Confirmed pickups so far: ' + groupOcc(owner).length + ' of ' + MIN_OCC + '.' };
     if (!occ.verified && !model) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are.', btn: ['Strong unlock', strongUnlock] };
-    if (occ.elig >= HOLD_TARGET) return { title: 'Done: put the phone down', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it lies flat for 5 s.' +
-      (model || !occ.verified ? '' : rd.ok ? ' Then it trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText: heldS + ' s held still' };
+    // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
+    const sw = swipeModels ? occ.swSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET));
+    const progText = heldS + ' of 30 s still' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '');
+    if (prog >= 1) return { title: 'Done: put the phone down', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it lies flat for 5 s.' +
+      (model || !occ.verified ? '' : rd.ok ? ' Then it trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText };
+    if (swipeModels) return { title: 'Use it normally: scroll, swipe or just hold it', sub: 'Sitting or standing, no walking. Either 30 s still or 5 swipes completes it.', prog, progText };
     const still = ELIGIBLE.has(ctx);
     return { title: still ? 'Hold it still…' : 'Hold it still (now: ' + (CTX_NAME[ctx] || 'moving').toLowerCase() + ')', sub: 'Sit or stand, read or scroll gently, no walking.',
-      prog: occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s still' };
+      prog, progText };
   }
   ui.nextBtn.addEventListener('click', () => { if (nextAction) nextAction(); });
 
