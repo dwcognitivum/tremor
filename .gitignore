@@ -1,1 +1,4 @@
 .DS_Store
+# derived from H-MOG / Oxford or personal recordings: not to be published (see CLAUDE.md)
+identity_background*.json
+identity_v*_*.csv

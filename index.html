@@ -6,7 +6,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#EEF1F4">
 <title>Phone sensor experiments</title>
-<!-- index v2, 14 September 2026: eight experiment cards -->
+<!-- index v3, 26 November 2026: nine experiment cards -->
 <style>
   :root { --paper: #EEF1F4; --panel: #F8FAFC; --rule: #B6C1CE; --ink: #14213D; --ink-2: #2F6B9A; --muted: #5E6B7C; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -84,6 +84,12 @@
   <small>Two files per session. Person code, grip and swiping hand are entered first.</small>
 </a>
 
-<p class="note">Keep index.html, tremor.html, taprecoil.html, context.html, gait.html, gesture.html, target.html, typing.html and paired.html in the same folder on the host. Files saved from any page go to the phone's downloads or share sheet. Index v2.</p>
+<a class="card" href="identity.html">
+  <b>Identity</b>
+  <span>Is the person holding the phone its owner? Learns your grip, tilt and hand tremor on the phone from pickups you confirm with a passkey, then greets you or says Impostor. Context gate, rest calibration, holding and continuity experts, evidence summed over pickups. Saves windows, samples and pickups to CSV.</span>
+  <small>Needs a background of other people (Setup) and three confirmed pickups before it answers.</small>
+</a>
+
+<p class="note">Keep index.html, tremor.html, taprecoil.html, context.html, gait.html, gesture.html, target.html, typing.html, paired.html and identity.html in the same folder on the host. Files saved from any page go to the phone's downloads or share sheet. Index v3.</p>
 </body>
 </html>
