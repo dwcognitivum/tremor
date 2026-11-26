@@ -65,6 +65,9 @@
   .checks { display: flex; flex-wrap: wrap; gap: 6px; }
   .chk { font-size: 13px; padding: 4px 9px; border-radius: 999px; border: 1.5px solid var(--rule); color: var(--muted); }
   .chk.ok { border-color: var(--good); color: var(--good); }
+  .tapstart { position: fixed; inset: 0; z-index: 9; background: rgba(20, 33, 61, 0.82); color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border-radius: 0; }
+  .tapstart b { font-size: 28px; font-weight: 600; } .tapstart span { font-size: 15px; opacity: 0.85; }
+  .results { display: flex; flex-direction: column; gap: 8px; }
   details { background: var(--panel); border: 1.5px solid var(--rule); border-radius: 6px; padding: 10px 12px; }
   .status { font-size: 14px; color: var(--ink-2); min-height: 1.4em; }
   .note { font-size: 12px; color: var(--muted); }
@@ -85,6 +88,8 @@
 </style>
 </head>
 <body>
+<button class="tapstart" id="tapStart" hidden><b>Tap to start</b><span>Turns on the motion sensors</span></button>
+
 <div class="signin" id="signin" hidden>
   <div class="card">
     <b>Sign in</b>
@@ -112,8 +117,14 @@
 <div class="row">
   <button class="primary" id="startBtn">Start</button>
   <button class="secondary" id="unlockBtn" disabled>Strong unlock</button>
-  <button class="secondary" id="handBtn" disabled>Handed over</button>
+  <button class="secondary" id="testBtn" disabled>Run a test</button>
 </div>
+
+<section class="results" id="testRes" hidden>
+  <h2>Test results</h2>
+  <div class="tablewrap"><table><thead><tr><th>round</th><th>who</th><th>held s</th><th>verdict</th><th>evidence</th></tr></thead><tbody id="testBody"></tbody></table></div>
+  <div class="row"><button class="secondary" id="testCsvBtn">Save results</button></div>
+</section>
 
 <div class="checks" id="checks"></div>
 <p class="status" id="status"></p>
@@ -135,8 +146,8 @@
 </details>
 
 <details id="testSec">
-  <summary>Test with someone else</summary>
-  <p class="note">Select Someone else and type their code, hand the phone over (no strong unlock), let them hold it still for 30 s and put it down. Select Owner again when you take it back.</p>
+  <summary>Who is holding it (manual)</summary>
+  <p class="note">Run a test does this for you. By hand: select Someone else and type their code, hand the phone over (no strong unlock), let them hold it still for 30 s and put it down; select Owner again when you take it back. Handed over starts the evidence afresh.</p>
   <div class="seg" id="holderSeg">
     <button id="hOwner" aria-pressed="true">Owner</button>
     <button id="hOther" aria-pressed="false">Someone else</button>
@@ -145,6 +156,7 @@
     <label class="field">Owner code<input type="text" id="ownerCode" value="me" autocomplete="off" autocapitalize="off"></label>
     <label class="field">Other person's code<input type="text" id="otherCode" value="p1" autocomplete="off" autocapitalize="off"></label>
   </div>
+  <div class="row"><button class="secondary" id="handBtn" disabled>Handed over</button></div>
 </details>
 
 <details>
@@ -182,7 +194,7 @@
 
 <script>
 (() => {
-  const VERSION = 5;
+  const VERSION = 6;
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
   // ---------- constants ----------
@@ -514,7 +526,8 @@
   const ui = { start: $('startBtn'), unlock: $('unlockBtn'), hand: $('handBtn'), banner: $('banner'), verdict: $('verdict'), verdictSub: $('verdictSub'),
     rCtx: $('rCtx'), rOcc: $('rOcc'), rWin: $('rWin'), rEnrol: $('rEnrol'), rDays: $('rDays'), rModel: $('rModel'), rCal: $('rCal'), experts: $('experts'),
     hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), runState: $('runState'), warn: $('warn'), nextTitle: $('nextTitle'), nextSub: $('nextSub'), nextProg: $('nextProg'),
-    nextBar: $('nextBar'), nextBtn: $('nextBtn'), checks: $('checks'),
+    nextBar: $('nextBar'), nextBtn: $('nextBtn'), checks: $('checks'), testBtn: $('testBtn'), testRes: $('testRes'), testBody: $('testBody'),
+    testCsv: $('testCsvBtn'), tapStart: $('tapStart'),
     occBody: document.querySelector('#occTable tbody'), winCsv: $('winCsvBtn'), smpCsv: $('smpCsvBtn'), occCsv: $('occCsvBtn'),
     cal: $('calBtn'), reg: $('regBtn'), bg: $('bgBtn'), bgFile: $('bgFile'), train: $('trainBtn'), diag: $('diag'), dataDiag: $('dataDiag'),
     delOwner: $('delOwnerBtn'), delBg: $('delBgBtn'), ver: $('ver'), signin: $('signin'), nameIn: $('nameIn'), signBtn: $('signBtn'), signOut: $('signOutBtn') };
@@ -726,7 +739,9 @@
     history.unshift(row); if (history.length > 200) history.pop();
     DB.set('history', history);
     const learned = occ.enrolled > 0 || (occ.holder === 'other' && occ.elig > 0);   // new owner data, or someone else on this phone
+    const ended = occ;
     occ = null;
+    if (test) testPickupEnded(ended);
     renderTable();
     if (learned && readyToTrain().ok) train();
   }
@@ -863,6 +878,57 @@
     status('Background: added ' + added + ' windows.'); render();
   }
 
+  // ---------- guided test: you, someone else three times, you again; verdicts recorded per pickup ----------
+  let test = null, lastTest = null;
+  function setHolder(h, code) {
+    if (code != null) { ui.otherCode.value = code; DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]); }
+    if (holder !== h) { holder = h; breakStream(); }
+  }
+  function startTest() {
+    if (!model) { status('Run a test once the model is trained.'); return; }
+    const code = (prompt('Initials of the other person (they will hold the phone three times):', ui.otherCode.value) || '').trim();
+    if (!code) return;
+    const me = { who: 'owner' }, them = { who: 'other', code };
+    test = { rounds: [me, them, them, them, me], i: 0, armed: !occ, results: [], note: '', code };
+    if (test.armed) applyRound();
+    ui.testRes.hidden = false; renderTest(); render();
+  }
+  function applyRound() { const r = test.rounds[test.i]; setHolder(r.who, r.who === 'other' ? r.code : null); }
+  function stopTest(msg) { if (test && test.results.length) lastTest = test; test = null; setHolder('owner'); status(msg); renderTest(); render(); }
+  function testPickupEnded(o) {
+    if (!test.armed) { test.armed = true; applyRound(); render(); return; }   // the pickup the test was started in does not count
+    if (o.elig < 2) { test.note = 'That hold was under 10 s still, so this round is repeated.'; render(); return; }
+    const r = test.rounds[test.i], v = o.fused;
+    test.results.push({ round: test.i + 1, who: r.who === 'owner' ? (userName || 'owner') : r.code, owner: r.who === 'owner', held: Math.round(o.elig * WIN / FS),
+      evidence: v, verdict: v == null ? 'no score' : v >= DECIDE ? 'Hello' : v <= -DECIDE ? 'Impostor' : 'Not sure' });
+    test.note = ''; test.i++;
+    if (test.i >= test.rounds.length) {
+      const t = test, ok = t.results.filter(x => x.owner ? x.verdict === 'Hello' : x.verdict === 'Impostor').length;
+      stopTest('Test finished: ' + ok + ' of ' + t.results.length + ' rounds called right.');
+    } else { applyRound(); renderTest(); render(); }
+  }
+  function testStep() {
+    const r = test.rounds[test.i], n = test.rounds.length, name = r.who === 'owner' ? (userName || 'you') : r.code;
+    const head = 'Round ' + (test.i + 1) + ' of ' + n + ': ', heldS = occ ? Math.round(occ.elig * WIN / FS) : 0;
+    if (!test.armed) return { title: 'Put the phone down flat to begin', sub: 'The test starts with the phone on a table.' };
+    if (!occ) return { title: head + (r.who === 'owner' ? name + ' picks it up' : 'hand it to ' + name),
+      sub: (r.who === 'owner' ? 'No strong unlock. ' : name + ' picks it up, no strong unlock. ') + 'Hold it still for 30 s, then put it down.' + (test.note ? ' ' + test.note : '') };
+    if (occ.elig >= HOLD_TARGET) return { title: head + 'done, put it down', sub: 'Flat on the table for 5 s; the next round follows.', prog: 1, progText: heldS + ' s held still' };
+    return { title: head + name + ', hold it still…', sub: 'Sit or stand, the way you usually hold it.', prog: occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s still' };
+  }
+  function renderTest() {
+    const t = test || lastTest;
+    ui.testRes.hidden = !t;
+    if (!t) return;
+    ui.testBody.innerHTML = t.results.map(x => '<tr><td>' + x.round + '</td><td>' + x.who + '</td><td>' + x.held + '</td><td>' + x.verdict + '</td><td>' + fmt(x.evidence) + '</td></tr>').join('') +
+      (test ? '<tr><td>' + (test.i + 1) + '</td><td>' + (test.rounds[test.i].who === 'owner' ? (userName || 'owner') : test.code) + '</td><td colspan="3">in progress</td></tr>' : '');
+  }
+  function saveTest() {
+    const t = test || lastTest; if (!t) return;
+    download('identity_v' + VERSION + '_test_' + stamp() + '.csv', ['round,who,is_owner,held_s,verdict,evidence',
+      ...t.results.map(x => [x.round, x.who, x.owner ? 1 : 0, x.held, x.verdict, num(x.evidence)].join(','))]);
+  }
+
   // ---------- next step: one plain instruction for what to do now ----------
   const HOLD_TARGET = 6;   // still windows asked for per pickup (~30 s)
   let nextAction = null;
@@ -874,6 +940,7 @@
       prog: calib.restS.length / REST_MIN_S, progText: calib.restS.length + ' of ' + REST_MIN_S + ' s still' };
     if (!cred) return { title: 'Register a passkey', sub: 'Face ID or Touch ID will confirm it is you each time you pick the phone up (Strong unlock).', btn: ['Register passkey', register] };
     if (!bg.length) return { title: 'Load the background file', sub: "Other people's motion to compare you with: pick identity_background_hmog.json in Files.", btn: ['Load background', () => ui.bgFile.click()] };
+    if (test) return testStep();
     if (training) return { title: 'Training on your pickups…', sub: 'A few seconds. You can keep using the phone.' };
     if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, hold it still for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
       : { title: heldS >= 30 ? 'Done: put the phone down' : 'They hold it still…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s still' };
@@ -944,6 +1011,8 @@
       expertCard('Swipes', null, 'Not in this build (needs the 60 Hz check)', true);
     ui.hOwner.setAttribute('aria-pressed', String(holder === 'owner')); ui.hOther.setAttribute('aria-pressed', String(holder === 'other'));
     ui.train.disabled = training || !readyToTrain().ok;
+    ui.testBtn.disabled = !running || measuring || !model; ui.testBtn.textContent = test ? 'Stop the test' : 'Run a test';
+    ui.tapStart.hidden = running || !userName;
     ui.diag.textContent = 'Rate ' + (rateHz || '–') + '/s. Rest seconds ' + calib.restS.length + (calib.restS.length < REST_MIN_S ? ' (need ' + REST_MIN_S + ': lay the phone flat; nothing is scored before)' : '') +
       ', accel gain ' + calib.gain.toFixed(4) + ', gyro bias ' + calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (calib.accelSign > 0 ? '+' : '−') +
       ', gyro sign ' + (calib.gyroSign > 0 ? '+' : '−') + (gyroCorr != null ? ' (agreement ' + gyroCorr.toFixed(2) + ')' : '') + '. Passkey ' + (cred ? 'registered' : 'none') + '.';
@@ -1012,6 +1081,9 @@
   ui.start.addEventListener('click', start);
   ui.unlock.addEventListener('click', strongUnlock);
   ui.hand.addEventListener('click', () => { breakStream('handed over'); render(); });
+  ui.testBtn.addEventListener('click', () => test ? stopTest('Test stopped.') : startTest());
+  ui.testCsv.addEventListener('click', saveTest);
+  ui.tapStart.addEventListener('click', () => { if (!running) start(); });
   ui.hOwner.addEventListener('click', () => { if (holder !== 'owner') { holder = 'owner'; breakStream('holder changed'); } render(); });
   ui.hOther.addEventListener('click', () => { if (holder !== 'other') { holder = 'other'; breakStream('holder changed'); } render(); });
   ui.cal.addEventListener('click', () => { calMode = true; calStartN = calib.restS.length; ui.cal.textContent = 'Calibrating 0 of 15 s';
@@ -1033,7 +1105,7 @@
   function signIn() {
     const n = ui.nameIn.value.trim();
     if (!n) { ui.nameIn.focus(); return; }
-    userName = n; DB.set('name', n); ui.signin.hidden = true;
+    userName = n; DB.set('name', n); ui.signin.hidden = true; ui.tapStart.hidden = running;
     if (ui.ownerCode.value === 'me') { ui.ownerCode.value = n.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'me'; DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]); }
     render();
   }
