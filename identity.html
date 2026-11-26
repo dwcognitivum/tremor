@@ -194,7 +194,7 @@
 
 <script>
 (() => {
-  const VERSION = 8;
+  const VERSION = 9;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -203,6 +203,7 @@
   const G = 9.81, REST_MIN_S = 10, REST_KEEP_S = 600;        // rest calibration as ijepa/imu_calibrate.py
   const ELIGIBLE = new Set(['still', 'flat']);               // contexts the holding expert scores (H-MOG seated holding)
   const ELIGIBLE_FRAC = 0.8;                                  // share of a window's context ticks that must be eligible
+  const GAP_END_S = 15;                                       // a pause in motion data longer than this ends the pickup
   const PUTDOWN_S = 3;                                        // on a surface this long ends a pickup
   const CHAIN_RESET_S = 120;                                  // put down longer than this: evidence starts afresh
   const MIN_OCC = 3, MIN_WIN = 12, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
@@ -654,7 +655,8 @@
     const cur = { t, hasLin, v: [s * ag.x, s * ag.y, s * ag.z, ...(r && r.alpha != null ? [gs * r.beta * D2R, gs * r.gamma * D2R, gs * r.alpha * D2R] : [0, 0, 0]),
       ...(hasLin ? [la.x, la.y, la.z] : [0, 0, 0])] };
     if (!prev || t - prev.t > MAX_GAP_S || t <= prev.t) {
-      if (prev && t - prev.t > 1) breakStream('gap of ' + (t - prev.t).toFixed(1) + ' s in the motion data');
+      // Safari pauses motion events while the page scrolls: short gaps only drop the window being built; a long one ends the pickup
+      if (prev && t - prev.t > GAP_END_S) breakStream('no motion data for ' + Math.round(t - prev.t) + ' s');
       segBuf = null; ctxBuf = null; prev = cur; gridT = t; grid100T = t; swipeFlush(true); return;
     }
     while (grid100T <= t) {   // 10 ms grid for the swipe expert (calibrated, as its training data)
@@ -1134,7 +1136,7 @@
     if (!occ.verified && !model) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are.', btn: ['Strong unlock', strongUnlock] };
     // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
     const sw = swipeModels ? occ.swSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET));
-    const progText = heldS + ' of 30 s still' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '');
+    const progText = heldS + ' of 30 s still' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
     if (prog >= 1) return { title: 'Done: put the phone down', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it lies flat for 5 s.' +
       (model || !occ.verified ? '' : rd.ok ? ' Then it trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText };
     if (swipeModels) return { title: 'Use it normally: scroll, swipe or just hold it', sub: 'Sitting or standing, no walking. Either 30 s still or 5 swipes completes it.', prog, progText };
