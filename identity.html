@@ -51,11 +51,22 @@
   .seg button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
   label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); flex: 1; min-width: 120px; }
   input[type=text] { font: inherit; font-size: 15px; padding: 9px 10px; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--panel); color: var(--ink); }
-  .statusbox { background: var(--panel); border: 1.5px solid var(--rule); border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
-  .runstate { font-size: 14px; font-weight: 600; color: var(--muted); }
-  .runstate.live { color: var(--good); }
-  .runstate.starting { color: var(--ink-2); }
-  .status { font-size: 15px; color: var(--ink); min-height: 1.4em; }
+  [hidden] { display: none !important; }
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .runstate { font-size: 13px; font-weight: 600; color: var(--muted); border: 1.5px solid var(--rule); border-radius: 999px; padding: 4px 10px; white-space: nowrap; }
+  .runstate.live { color: var(--good); border-color: var(--good); }
+  .runstate.starting { color: var(--ink-2); border-color: var(--ink-2); }
+  .next { background: var(--panel); border: 2px solid var(--ink); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 6px; }
+  .next small { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+  .next b { font-size: 20px; font-weight: 600; line-height: 1.2; }
+  .next span { font-size: 14px; color: var(--muted); }
+  .prog { height: 10px; background: var(--grid); border-radius: 5px; overflow: hidden; }
+  .prog i { display: block; height: 100%; width: 0; background: var(--good); transition: width 0.3s; }
+  .checks { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chk { font-size: 13px; padding: 4px 9px; border-radius: 999px; border: 1.5px solid var(--rule); color: var(--muted); }
+  .chk.ok { border-color: var(--good); color: var(--good); }
+  details { background: var(--panel); border: 1.5px solid var(--rule); border-radius: 6px; padding: 10px 12px; }
+  .status { font-size: 14px; color: var(--ink-2); min-height: 1.4em; }
   .note { font-size: 12px; color: var(--muted); }
   .diag { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .warn { font-size: 13px; color: var(--mark); }
@@ -83,8 +94,20 @@
   </div>
 </div>
 
-<h1>Identity <span class="ver" id="ver"></span></h1>
-<p class="sub">Is the person holding the phone its owner? Motion sensors only. Everything stays on this phone until you save a file.</p>
+<header class="top">
+  <h1>Identity <span class="ver" id="ver"></span></h1>
+  <b class="runstate" id="runState" role="status">● Stopped</b>
+</header>
+
+<div class="banner" id="banner"><b id="verdict">Tap Start</b><span id="verdictSub"></span></div>
+
+<section class="next" id="next" aria-live="polite">
+  <small>Next step</small>
+  <b id="nextTitle">Tap Start</b>
+  <span id="nextSub"></span>
+  <div class="prog" id="nextProg" hidden><i id="nextBar"></i></div>
+  <button class="primary" id="nextBtn" hidden></button>
+</section>
 
 <div class="row">
   <button class="primary" id="startBtn">Start</button>
@@ -92,45 +115,47 @@
   <button class="secondary" id="handBtn" disabled>Handed over</button>
 </div>
 
-<div class="banner" id="banner"><b id="verdict">Tap Start</b><span id="verdictSub"></span></div>
+<div class="checks" id="checks"></div>
+<p class="status" id="status"></p>
+<p class="warn" id="warn"></p>
 
-<div class="statusbox" role="status" aria-live="polite">
-  <b class="runstate" id="runState">● Stopped</b>
-  <p class="status" id="status"></p>
-  <p class="warn" id="warn"></p>
-</div>
+<details>
+  <summary>What the phone sees</summary>
+  <div class="readings">
+    <div class="reading"><b id="rCtx"></b><small>context</small></div>
+    <div class="reading"><b id="rOcc"></b><small>this pickup, s held</small></div>
+    <div class="reading"><b id="rWin"></b><small>still windows</small></div>
+    <div class="reading"><b id="rEnrol"></b><small>enrolled pickups</small></div>
+    <div class="reading"><b id="rDays"></b><small>enrolled days</small></div>
+    <div class="reading"><b id="rModel"></b><small>model</small></div>
+    <div class="reading"><b id="rCal"></b><small>rest calibration</small></div>
+  </div>
+  <h2>Experts (evidence, owner vs someone else)</h2>
+  <div class="experts" id="experts"></div>
+</details>
 
-<div class="readings">
-  <div class="reading"><b id="rCtx"></b><small>context</small></div>
-  <div class="reading"><b id="rOcc"></b><small>this pickup, s held</small></div>
-  <div class="reading"><b id="rWin"></b><small>still windows scored</small></div>
-  <div class="reading"><b id="rEnrol"></b><small>enrolled pickups</small></div>
-  <div class="reading"><b id="rDays"></b><small>enrolled days</small></div>
-  <div class="reading"><b id="rModel"></b><small>model</small></div>
-  <div class="reading"><b id="rCal"></b><small>rest calibration</small></div>
-</div>
+<details id="testSec">
+  <summary>Test with someone else</summary>
+  <p class="note">Select Someone else and type their code, hand the phone over (no strong unlock), let them hold it still for 30 s and put it down. Select Owner again when you take it back.</p>
+  <div class="seg" id="holderSeg">
+    <button id="hOwner" aria-pressed="true">Owner</button>
+    <button id="hOther" aria-pressed="false">Someone else</button>
+  </div>
+  <div class="row">
+    <label class="field">Owner code<input type="text" id="ownerCode" value="me" autocomplete="off" autocapitalize="off"></label>
+    <label class="field">Other person's code<input type="text" id="otherCode" value="p1" autocomplete="off" autocapitalize="off"></label>
+  </div>
+</details>
 
-<h2>Experts (log-likelihood ratio, owner vs someone else)</h2>
-<div class="experts" id="experts"></div>
-
-<h2>Who is holding it (ground truth, for testing)</h2>
-<div class="seg" id="holderSeg">
-  <button id="hOwner" aria-pressed="true">Owner</button>
-  <button id="hOther" aria-pressed="false">Someone else</button>
-</div>
-<div class="row">
-  <label class="field">Owner code<input type="text" id="ownerCode" value="me" autocomplete="off" autocapitalize="off"></label>
-  <label class="field">Other person's code<input type="text" id="otherCode" value="p1" autocomplete="off" autocapitalize="off"></label>
-</div>
-
-<h2>Pickups</h2>
-<div class="tablewrap"><table id="occTable"><thead><tr><th>time</th><th>held s</th><th>win</th><th>holder</th><th>hold</th><th>cont</th><th>fused</th><th>chain</th></tr></thead><tbody></tbody></table></div>
-
-<div class="row">
-  <button class="secondary" id="winCsvBtn" disabled>Save windows CSV</button>
-  <button class="secondary" id="smpCsvBtn" disabled>Save samples CSV</button>
-  <button class="secondary" id="occCsvBtn" disabled>Save pickups CSV</button>
-</div>
+<details>
+  <summary>Pickups and saved files</summary>
+  <div class="tablewrap"><table id="occTable"><thead><tr><th>time</th><th>held s</th><th>win</th><th>holder</th><th>hold</th><th>cont</th><th>fused</th><th>chain</th></tr></thead><tbody></tbody></table></div>
+  <div class="row">
+    <button class="secondary" id="winCsvBtn" disabled>Save windows CSV</button>
+    <button class="secondary" id="smpCsvBtn" disabled>Save samples CSV</button>
+    <button class="secondary" id="occCsvBtn" disabled>Save pickups CSV</button>
+  </div>
+</details>
 
 <details id="setup">
   <summary>Setup and data</summary>
@@ -150,11 +175,14 @@
   </div>
 </details>
 
-<p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second, gyro in rad/s, axes in the Android convention used by the training data (face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain (to 9.81) and the gyro bias; at least 10 such seconds are needed. Context gate: the rules from the context detector page, every 0.24 s. Holding expert: every 5.12 s window that was held still (in hand, seated or standing, not walking) gives 130 features (60 per-axis statistics and band energies plus 70 grip, tilt, tremor and coupling features, with the device-like ones dropped) and is scored by a logistic model trained on this phone: your windows against other people's (the background). Your windows come only from pickups confirmed by a strong unlock (passkey with Face ID, Touch ID or the device code) while Owner is selected. Continuity expert: the first four held windows after a strong unlock form a snapshot model, which scores the rest of that pickup only; a put-down ends it. A pickup's evidence is the mean window score turned into a log-likelihood ratio by a calibration fitted on this phone (each of your pickups is scored by a model trained without it; impostors are background people left out of training). Holding and continuity overlap, so within a pickup their ratios are summed and divided by 1 plus their measured correlation; one pickup counts for at most ±6 (about 400 to 1). Separate pickups add up while the phone is put down for less than two minutes; a longer put-down, the page being hidden, or Handed over starts afresh. Walking is shown but not scored (gait expert pending), and swipe evidence is pending too. With Someone else selected, held windows are stored as background for this phone, which is the most useful background there is: another person on the owner's phone. Evidence above +2.3 (10 to 1) reads as owner, below −2.3 as someone else.</p>
+<details>
+  <summary>How it works</summary>
+  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second, gyro in rad/s, axes in the Android convention used by the training data (face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain (to 9.81) and the gyro bias; at least 10 such seconds are needed. Context gate: the rules from the context detector page, every 0.24 s. Holding expert: every 5.12 s window that was held still (in hand, seated or standing, not walking) gives 130 features (60 per-axis statistics and band energies plus 70 grip, tilt, tremor and coupling features, with the device-like ones dropped) and is scored by a logistic model trained on this phone: your windows against other people's (the background). Your windows come only from pickups confirmed by a strong unlock (passkey with Face ID, Touch ID or the device code) while Owner is selected. Continuity expert: the first four held windows after a strong unlock form a snapshot model, which scores the rest of that pickup only; a put-down ends it. A pickup's evidence is the mean window score turned into a log-likelihood ratio by a calibration fitted on this phone (each of your pickups is scored by a model trained without it; impostors are background people left out of training). Holding and continuity overlap, so within a pickup their ratios are summed and divided by 1 plus their measured correlation; one pickup counts for at most ±6 (about 400 to 1). Separate pickups add up while the phone is put down for less than two minutes; a longer put-down, the page being hidden, or Handed over starts afresh. Walking is shown but not scored (gait expert pending), and swipe evidence is pending too. With Someone else selected, held windows are stored as background for this phone, which is the most useful background there is: another person on the owner's phone. Evidence above +2.3 (10 to 1) reads as owner, below −2.3 as someone else.</p>
+</details>
 
 <script>
 (() => {
-  const VERSION = 3;
+  const VERSION = 4;
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
   // ---------- constants ----------
@@ -484,7 +512,8 @@
   const $ = id => document.getElementById(id);
   const ui = { start: $('startBtn'), unlock: $('unlockBtn'), hand: $('handBtn'), banner: $('banner'), verdict: $('verdict'), verdictSub: $('verdictSub'),
     rCtx: $('rCtx'), rOcc: $('rOcc'), rWin: $('rWin'), rEnrol: $('rEnrol'), rDays: $('rDays'), rModel: $('rModel'), rCal: $('rCal'), experts: $('experts'),
-    hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), runState: $('runState'), warn: $('warn'),
+    hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), runState: $('runState'), warn: $('warn'), nextTitle: $('nextTitle'), nextSub: $('nextSub'), nextProg: $('nextProg'),
+    nextBar: $('nextBar'), nextBtn: $('nextBtn'), checks: $('checks'),
     occBody: document.querySelector('#occTable tbody'), winCsv: $('winCsvBtn'), smpCsv: $('smpCsvBtn'), occCsv: $('occCsvBtn'),
     cal: $('calBtn'), reg: $('regBtn'), bg: $('bgBtn'), bgFile: $('bgFile'), train: $('trainBtn'), diag: $('diag'), dataDiag: $('dataDiag'),
     delOwner: $('delOwnerBtn'), delBg: $('delBgBtn'), ver: $('ver'), signin: $('signin'), nameIn: $('nameIn'), signBtn: $('signBtn'), signOut: $('signOutBtn') };
@@ -685,7 +714,7 @@
   function startOccasion(wall) {
     if (!chain || lastPutDown === null || wall - lastPutDown > CHAIN_RESET_S * 1000) newChain();
     occ = { id: 'o' + wall, chain: chain.id, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, sum: 0, hold: null, snapWin: [], snap: null, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0 };
+      n: 0, elig: 0, sum: 0, hold: null, snapWin: [], snap: null, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0 };
   }
   function endOccasion(wall) {
     if (!occ) return;
@@ -716,7 +745,7 @@
       verified: !!(occ && occ.verified), enrolled: false, hs: null, cs: null, f };
     if (occ && major !== 'surface') occ.held += WIN / FS;
     if (occ && elig) {
-      occ.person = personCode(); occ.holder = holder;
+      occ.person = personCode(); occ.holder = holder; occ.elig++;
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
       if (holder === 'owner' && occ.verified) { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; row.enrolled = true; trimOwner(); }
       if (holder === 'other') { bg.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
@@ -833,6 +862,31 @@
     status('Background: added ' + added + ' windows.'); render();
   }
 
+  // ---------- next step: one plain instruction for what to do now ----------
+  const HOLD_TARGET = 6;   // still windows asked for per pickup (~30 s)
+  let nextAction = null;
+  function nextStep() {
+    const rd = readyToTrain(), heldS = occ ? Math.round(occ.elig * WIN / FS) : 0;
+    if (!running) return { title: 'Tap Start', sub: 'Starts the motion sensors. Keep this page on screen while you use it.' };
+    if (measuring) return { title: 'Starting…', sub: 'Measuring the sample rate, two seconds.' };
+    if (calib.restS.length < REST_MIN_S) return { title: 'Lay the phone flat on a table', sub: 'Screen up, on a hard surface, and do not touch it. This calibrates the sensors.',
+      prog: calib.restS.length / REST_MIN_S, progText: calib.restS.length + ' of ' + REST_MIN_S + ' s still' };
+    if (!cred) return { title: 'Register a passkey', sub: 'Face ID or Touch ID will confirm it is you each time you pick the phone up (Strong unlock).', btn: ['Register passkey', register] };
+    if (!bg.length) return { title: 'Load the background file', sub: "Other people's motion to compare you with: pick identity_background_hmog.json in Files.", btn: ['Load background', () => ui.bgFile.click()] };
+    if (training) return { title: 'Training on your pickups…', sub: 'A few seconds. You can keep using the phone.' };
+    if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, hold it still for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
+      : { title: heldS >= 30 ? 'Done: put the phone down' : 'They hold it still…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s still' };
+    if (!occ) return model ? { title: 'Pick the phone up and hold it still', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
+      : { title: 'Pick the phone up', sub: 'Then tap Strong unlock. Confirmed pickups so far: ' + groupOcc(owner).length + ' of ' + MIN_OCC + '.' };
+    if (!occ.verified && !model) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are.', btn: ['Strong unlock', strongUnlock] };
+    if (occ.elig >= HOLD_TARGET) return { title: 'Done: put the phone down', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it lies flat for 5 s.' +
+      (model || !occ.verified ? '' : rd.ok ? ' Then it trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText: heldS + ' s held still' };
+    const still = ELIGIBLE.has(ctx);
+    return { title: still ? 'Hold it still…' : 'Hold it still (now: ' + (CTX_NAME[ctx] || 'moving').toLowerCase() + ')', sub: 'Sit or stand, read or scroll gently, no walking.',
+      prog: occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s still' };
+  }
+  ui.nextBtn.addEventListener('click', () => { if (nextAction) nextAction(); });
+
   // ---------- rendering ----------
   const fmt = v => v == null ? '' : (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1);
   function bar(v) {
@@ -853,8 +907,16 @@
     else if (ch >= DECIDE) { title = 'Hello, ' + who; col = '#2E8B57'; }
     else if (ch <= -DECIDE) { title = 'Impostor'; col = '#C8462B'; }
     ui.verdict.textContent = title; ui.banner.style.background = col;
-    ui.verdictSub.textContent = running && !model ? (readyToTrain().ok ? (training ? 'Training now.' : 'Ready: it trains when you next put the phone down.') : 'Strong unlock, then hold the phone. Still needs ' + readyToTrain().why.join(', ') + '.') : ch == null ? '' : 'Evidence ' + fmt(ch) + ' over ' + ((chain ? chain.n : 0) + (occ ? 1 : 0)) + ' pickup(s)' +
+    ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.') : ch == null ? '' : 'Evidence ' + fmt(ch) + ' over ' + ((chain ? chain.n : 0) + (occ ? 1 : 0)) + ' pickup(s)' +
       (ch != null ? ', ' + (ch >= 0 ? Math.min(9999, Math.exp(ch)).toFixed(ch > 4.6 ? 0 : 1) + ' to 1 for the owner' : Math.min(9999, Math.exp(-ch)).toFixed(-ch > 4.6 ? 0 : 1) + ' to 1 against') : '');
+    const ns = nextStep();
+    ui.nextTitle.textContent = ns.title;
+    ui.nextSub.textContent = (ns.progText ? ns.progText + '. ' : '') + (ns.sub || '');
+    ui.nextProg.hidden = ns.prog == null; if (ns.prog != null) ui.nextBar.style.width = Math.round(100 * ns.prog) + '%';
+    ui.nextBtn.hidden = !ns.btn; if (ns.btn) { ui.nextBtn.textContent = ns.btn[0]; nextAction = ns.btn[1]; }
+    const nOcc = groupOcc(owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
+    ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
+      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (model && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : ''));
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
     ui.runState.textContent = !running ? '● Stopped' : measuring ? '● Starting: measuring the sample rate' : '● Live · ' + rateHz + ' samples/s' + (training ? ' · training' : '');
     ui.runState.className = 'runstate' + (!running ? '' : measuring ? ' starting' : ' live');
