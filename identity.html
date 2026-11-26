@@ -194,7 +194,7 @@
 
 <script>
 (() => {
-  const VERSION = 9;
+  const VERSION = 10;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -209,6 +209,7 @@
   const MIN_OCC = 3, MIN_WIN = 12, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
   const DEFAULT_RHO = 0.7;                                    // holding vs continuity correlation until measured
   const DECIDE = Math.log(10);                                // verdict threshold on summed evidence
+  const RHO_GAIT = 0.5;                                       // gait vs the other experts (same hand and phone, different motion)
   const RHO_SWIPE = 0.6;                                      // swipe vs holding evidence correlation used in fusion
   const LLR_CAP = 6;                                          // one pickup moves the evidence by at most ~400 to 1 (calibration extrapolates beyond that)
   const MAX_SAMPLES = 90000, MAX_ENROL = 6000;                // 30 min of samples in memory; enrolled windows kept
@@ -216,7 +217,8 @@
   // ---------- context gate (rules and thresholds from context.html v7, run on the 50 Hz stream) ----------
   const SURFACE_LF = 0.04, SURFACE_TREMOR = 0.2, MOVING_LF = 0.6, VEHICLE_LF_MAX = 1.0, VEHICLE_GYRO = 2.0, VEHICLE_TC = 8;
   const STILL_GYRO_MAX = 2.0, SWING_LF = 2.5, WALK_MIN_LF = 0.7, WALK_HOLD = 2, MOVING_GYRO = 6, FLAT_ANGLE = 18, SWING_TILT = 7;
-  const CTX_NAME = { surface: 'On a surface', still: 'In hand, still', flat: 'Held flat', lying: 'Lying on back', moving: 'Hand moving',
+  const HELD_LF_MAX = 0.8;    // identity: in hand while movement (0.3-4 Hz) stays below this; seated H-MOG use: 95% below 0.72 m/s^2
+  const CTX_NAME = { surface: 'On a surface', still: 'In hand', flat: 'Held flat', lying: 'Lying on back', moving: 'Hand moving',
     walk_held: 'Walking', walk_swing: 'Walking, swinging', vehicle: 'Vehicle', none: '' };
   const TICK = 12;   // samples per context tick (0.24 s)
 
@@ -795,13 +797,14 @@
     const walking = now - lastWalkT < WALK_HOLD, swinging = walking && now - lastSwingT < WALK_HOLD;
     vehEma += (((lf < VEHICLE_LF_MAX && tremG > VEHICLE_GYRO && !regular) ? 1 : 0) - vehEma) * (TICK / FS / VEHICLE_TC);
     if (!inVehicle && vehEma > 0.6) inVehicle = true; else if (inVehicle && vehEma < 0.4) inVehicle = false;
+    // identity gate: in hand = not on a surface, not walking, movement below HELD_LF_MAX. No gyro-shake limits and no vehicle
+    // rule here: 71% of seated H-MOG phone use is above the context page's 2 deg/s 'still' limit (median 3.5 deg/s), and a
+    // hand using the phone reads as a vehicle by that rule. The holding expert is trained on all of that use.
     if (lf < SURFACE_LF && tremG < SURFACE_TREMOR) return 'surface';
-    if (inVehicle) return 'vehicle';
     if (walking) return swinging ? 'walk_swing' : 'walk_held';
     if (lf > SWING_LF && swing > 5) return 'walk_swing';
-    if (lf > MOVING_LF || (lf > 0.25 && tremG > MOVING_GYRO)) return 'moving';
+    if (lf > HELD_LF_MAX) return 'moving';
     if (tilt < FLAT_ANGLE) return gravFast[2] < 0 ? 'lying' : 'flat';
-    if (tremG > STILL_GYRO_MAX) return 'moving';
     return 'still';
   }
 
@@ -822,17 +825,17 @@
   function startOccasion(wall) {
     if (!chain || lastPutDown === null || wall - lastPutDown > CHAIN_RESET_S * 1000) newChain();
     occ = { id: 'o' + wall, chain: chain.id, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, snapWin: [], snap: null, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0 };
+      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, snapWin: [], snap: null, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0 };
   }
   function endOccasion(wall) {
     if (!occ) return;
     occ.end = wall; lastPutDown = wall;
     chain.done += occ.fused || 0; chain.n++;
     const row = { id: occ.id, start: occ.start, held: occ.held, n: occ.n, holder: occ.holder, person: occ.person, verified: occ.verified,
-      hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled, swipes: occ.swSeen, swipe: occ.swipe };
+      hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled, swipes: occ.swSeen, swipe: occ.swipe, walkWin: occ.gSeen, gait: occ.gait };
     history.unshift(row); if (history.length > 200) history.pop();
     DB.set('history', history);
-    const learned = occ.enrolled > 0 || occ.swEnrolled > 0 || (occ.holder === 'other' && (occ.elig > 0 || occ.swSeen > 0));   // new owner data, or someone else on this phone
+    const learned = occ.enrolled > 0 || occ.swEnrolled > 0 || occ.gEnrolled > 0 || (occ.holder === 'other' && (occ.elig > 0 || occ.swSeen > 0 || occ.gSeen > 0));   // new owner data, or someone else on this phone
     const ended = occ;
     occ = null;
     if (test) testPickupEnded(ended);
@@ -862,7 +865,21 @@
       if (model) { row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrOf(model.calib, occ.sum / occ.n, occ.n); }
       if (occ.verified && !occ.snap && occ.snapWin.length < SNAP_WIN) { occ.snapWin.push(f); if (occ.snapWin.length === SNAP_WIN) buildSnapshot(occ); }
       else if (occ.snap) { row.cs = score(occ.snap, f); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrOf(model.ccalib, occ.csum / occ.cn, occ.cn) : null; }
-      occ.fused = fuse(occ.hold, occ.cont, occ.swipe);
+      occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
+    }
+    // gait expert: windows walking with the phone held up (as H-MOG walking), the same 130 features, its own per-person model
+    const walkElig = cx.filter(c => c === 'walk_held').length / cx.length >= ELIGIBLE_FRAC && !counts.surface && calib.restS.length >= REST_MIN_S;
+    row.walk = walkElig;
+    if (occ && walkElig) {
+      occ.person = personCode(); occ.holder = holder; occ.gSeen++;
+      const rec = { person: row.person, occ: occ.id, t: row.wall, f };
+      if (holder === 'owner' && occ.verified) {
+        ownerWalk.push(rec); DB.addWins([{ kind: 'owner_walk', ...rec }]); occ.gEnrolled++; row.enrolled = true;
+        if (ownerWalk.length > MAX_ENROL) { const cut = ownerWalk[ownerWalk.length - MAX_ENROL].t; ownerWalk = ownerWalk.slice(-MAX_ENROL); DB.deleteWins(r => r.kind === 'owner_walk' && r.t < cut); }
+      }
+      if (holder === 'other') { bgWalk.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_walk', src: 'this phone', ...rec }]); }
+      if (gaitModel) { const g = score(gaitModel, f); row.gs = g; occ.gsum += g; occ.gn++; occ.gait = gaitModel.calib ? llrOf(gaitModel.calib, occ.gsum / occ.gn, occ.gn) : null; }
+      occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     }
     row.hold = occ ? occ.hold : null; row.cont = occ ? occ.cont : null; row.fused = occ ? occ.fused : null; row.chainLLR = chainLLR();
     winLog.push(row); if (winLog.length > 2000) winLog.shift();
@@ -872,12 +889,13 @@
   const cap = v => Math.max(-LLR_CAP, Math.min(LLR_CAP, v));
   // experts overlap (same hand, same phone), so correlated evidence is discounted: holding + continuity by their measured
   // correlation, then swipes by RHO_SWIPE (grip vs swipe evidence correlated 0.55-0.71 in the research)
-  function fuse(h, c, s) {
-    let hc = null;
-    if (h != null && c != null) { const rho = model && model.rho != null ? model.rho : DEFAULT_RHO; hc = (h + c) / (1 + Math.max(0, Math.min(0.95, rho))); }
-    else hc = h != null ? h : c;
-    if (s == null) return hc == null ? null : cap(hc);
-    return cap(hc == null ? s : (hc + s) / (1 + RHO_SWIPE));
+  function fuse(h, c, s, g) {
+    let v = null;
+    if (h != null && c != null) { const rho = model && model.rho != null ? model.rho : DEFAULT_RHO; v = (h + c) / (1 + Math.max(0, Math.min(0.95, rho))); }
+    else v = h != null ? h : c;
+    if (s != null) v = v == null ? s : (v + s) / (1 + RHO_SWIPE);
+    if (g != null) v = v == null ? g : (v + g) / (1 + RHO_GAIT);
+    return v == null ? null : cap(v);
   }
   const chainLLR = () => chain ? chain.done + (occ && occ.chain === chain.id ? (occ.fused || 0) : 0) : null;
   function trimOwner() {
@@ -949,7 +967,7 @@
     if (gap) { swChunk = []; if (swWorker) swWorker.postMessage({ type: 'reset', i0: swIdx }); return; }
     if (swChunk.length < 60 || !swWorker) { if (!swWorker) swChunk = []; return; }
     const data = Float32Array.from(swChunk), n = data.length / 6;
-    const allow = !!occ && !['walk_held', 'walk_swing', 'surface', 'vehicle'].includes(ctx);
+    const allow = !!occ && !['walk_held', 'walk_swing', 'surface'].includes(ctx);
     swWorker.postMessage({ type: 'samples', i0: swIdx, n, data, allow }, [data.buffer]);
     swIdx += n; swChunk = [];
   }
@@ -963,7 +981,7 @@
     }
     if (holder === 'other') { bgSw.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_swipe', src: 'this phone', ...rec }]); }
     if (swModel) { occ.swsum += score(swModel, f); occ.swn++; occ.swipe = swModel.calib ? llrOf(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; }
-    occ.fused = fuse(occ.hold, occ.cont, occ.swipe);
+    occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     render();
   }
 
@@ -980,16 +998,24 @@
     const occs = groupOcc(ownerSw), people = new Set(bgSw.map(r => r.person)).size;
     return swipeModels && occs.length >= MIN_OCC && ownerSw.length >= MIN_SWIPES && people >= MIN_BG_PEOPLE;
   }
+  let gaitModel = null, ownerWalk = [], bgWalk = [];
+  function gaitReady() {
+    return groupOcc(ownerWalk).length >= MIN_OCC && ownerWalk.length >= MIN_WIN && new Set(bgWalk.map(r => r.person)).size >= MIN_BG_PEOPLE;
+  }
   let retrainPending = false;
   async function train(manual = true) {
     const rd = readyToTrain();
-    if (!rd.ok && !swipeReady()) { if (manual) status('Not ready to train: needs ' + rd.why.join(', ') + '.'); return; }
+    if (!rd.ok && !swipeReady() && !gaitReady()) { if (manual) status('Not ready to train: needs ' + rd.why.join(', ') + '.'); return; }
     if (training) { retrainPending = true; return; }   // new data arrived mid-training: train again when this one ends
     training = true; render();
     try {
       if (swipeReady()) {
         const so = await runJob('train', { owner: ownerSw, bg: bgSw, prev: swModel, opts: SWIPE_TRAIN }, p => status('Training swipes in the background: ' + p + '.'));
         swModel = so; await DB.set('swModel', swModel);
+      }
+      if (gaitReady()) {
+        const go = await runJob('train', { owner: ownerWalk, bg: bgWalk, prev: gaitModel, opts: { cont: false } }, p => status('Training walking in the background: ' + p + '.'));
+        gaitModel = go; await DB.set('gaitModel', gaitModel);
       }
       if (!rd.ok) throw new Error('holding model not ready: needs ' + rd.why.join(', '));
       const out = await runJob('train', { owner, bg, prev: model }, p => status('Training in the background: ' + p + '.'));
@@ -998,8 +1024,9 @@
       status('Trained on ' + model.nWin + ' windows from ' + model.nOcc + ' pickups against ' + model.nBg + ' other people in ' +
         (model.trainMs / 1000).toFixed(1) + ' s (' + model.fits + ' fits, ' + model.itersPerFit.toFixed(1) + ' Newton steps each' + (model.warm ? ', warm start' : '') + ').' +
         (model.eer4 != null ? ' Estimated error at 20 s held: ' + (100 * model.eer4).toFixed(1) + '% (equal error).' : '') + (model.calib ? '' : ' Calibration failed: too few pickups.') +
-        (swModel ? ' Swipes: ' + swModel.nWin + ' from ' + swModel.nOcc + ' pickups' + (swModel.calib ? '' : ', calibration not yet') + '.' : ''));
-    } catch (err) { status('Training: ' + err.message + (swModel ? ' (swipe model updated).' : '.')); }
+        (swModel ? ' Swipes: ' + swModel.nWin + ' from ' + swModel.nOcc + ' pickups' + (swModel.calib ? '' : ', calibration not yet') + '.' : '') +
+        (gaitModel ? ' Walking: ' + gaitModel.nWin + ' windows from ' + gaitModel.nOcc + ' pickups' + (gaitModel.eer4 != null ? ', est. error ' + (100 * gaitModel.eer4).toFixed(1) + '% at 20 s' : '') + '.' : ''));
+    } catch (err) { status('Training: ' + err.message + (swModel || gaitModel ? ' (swipe or walking model updated).' : '.')); }
     training = false; render();
     if (retrainPending) { retrainPending = false; train(false); }
   }
@@ -1044,7 +1071,7 @@
         if (j.format === 'tremor-identity-swipe-models') {
           swipeModels = j; await DB.set('swipeModels', j); startSwipeWorker(); status('Swipe models loaded.'); render(); continue;
         }
-        const kind = j.format === 'tremor-identity-swipe-background' ? 'bg_swipe' : j.format === 'tremor-identity-background' ? 'bg' : null;
+        const kind = { 'tremor-identity-swipe-background': 'bg_swipe', 'tremor-identity-background': 'bg', 'tremor-identity-walk-background': 'bg_walk' }[j.format] || null;
         const nf = kind === 'bg_swipe' ? N_SWIPE : FEAT.N;
         if (!kind || j.n_features !== nf) { status(file.name + ': not a background or swipe-model file for this page.'); continue; }
         const all = new Float32Array(unb64(j.f).buffer);
@@ -1059,7 +1086,7 @@
           rows.push({ kind: 'bg', src: file.name, person: v[col('person')] + '@' + file.name, occ: v[col('occasion')] + '@' + file.name, t: 0, f: Float32Array.from(v.slice(f0, f0 + FEAT.N), Number) });
         }
       }
-      await DB.addWins(rows); for (const r of rows) (r.kind === 'bg_swipe' ? bgSw : bg).push(r); added += rows.length;
+      await DB.addWins(rows); for (const r of rows) ({ bg, bg_swipe: bgSw, bg_walk: bgWalk })[r.kind].push(r); added += rows.length;
     }
     if (added) status('Background: added ' + added + ' windows or swipes.'); render();
   }
@@ -1098,9 +1125,9 @@
     const head = 'Round ' + (test.i + 1) + ' of ' + n + ': ', heldS = occ ? Math.round(occ.elig * WIN / FS) : 0;
     if (!test.armed) return { title: 'Put the phone down flat to begin', sub: 'The test starts with the phone on a table.' };
     if (!occ) return { title: head + (r.who === 'owner' ? name + ' picks it up' : 'hand it to ' + name),
-      sub: (r.who === 'owner' ? 'No strong unlock. ' : name + ' picks it up, no strong unlock. ') + 'Hold it still for 30 s, then put it down.' + (test.note ? ' ' + test.note : '') };
-    if (occ.elig >= HOLD_TARGET) return { title: head + 'done, put it down', sub: 'Flat on the table for 5 s; the next round follows.', prog: 1, progText: heldS + ' s held still' };
-    return { title: head + name + ', hold it still…', sub: 'Sit or stand, the way you usually hold it.', prog: occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s still' };
+      sub: (r.who === 'owner' ? 'No strong unlock. ' : name + ' picks it up, no strong unlock. ') + 'Hold it and use it normally for 30 s (read, scroll; no walking), then put it down.' + (test.note ? ' ' + test.note : '') };
+    if (occ.elig >= HOLD_TARGET) return { title: head + 'done, put it down', sub: 'Flat on the table for 5 s; the next round follows.', prog: 1, progText: heldS + ' s in hand' };
+    return { title: head + name + ', use it normally…', sub: 'Sit or stand, the way you usually hold it: read or scroll.', prog: occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s in hand' };
   }
   function renderTest() {
     const t = test || lastTest;
@@ -1129,17 +1156,18 @@
     if (!bg.length) return { title: 'Load the background file', sub: "Other people's motion to compare you with: pick identity_background_hmog.json in Files.", btn: ['Load background', () => ui.bgFile.click()] };
     if (test) return testStep();
     if (training) return { title: 'Training on your pickups…', sub: 'A few seconds. You can keep using the phone.' };
-    if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, hold it still for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
-      : { title: heldS >= 30 ? 'Done: put the phone down' : 'They hold it still…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s still' };
-    if (!occ) return model ? { title: 'Pick the phone up and hold it still', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
+    if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, use it normally for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
+      : { title: heldS >= 30 ? 'Done: put the phone down' : 'They use it normally…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s in hand' };
+    if (!occ) return model ? { title: 'Pick the phone up and use it', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
       : { title: 'Pick the phone up', sub: 'Then tap Strong unlock. Confirmed pickups so far: ' + groupOcc(owner).length + ' of ' + MIN_OCC + '.' };
     if (!occ.verified && !model) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are.', btn: ['Strong unlock', strongUnlock] };
     // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
-    const sw = swipeModels ? occ.swSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET));
-    const progText = heldS + ' of 30 s still' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
+    const sw = swipeModels ? occ.swSeen : 0, gw = bgWalk.length ? occ.gSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET, gw / HOLD_TARGET));
+    const progText = heldS + ' of 30 s in hand' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '') + (gw ? ' · ' + Math.round(gw * WIN / FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
     if (prog >= 1) return { title: 'Done: put the phone down', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it lies flat for 5 s.' +
       (model || !occ.verified ? '' : rd.ok ? ' Then it trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText };
-    if (swipeModels) return { title: 'Use it normally: scroll, swipe or just hold it', sub: 'Sitting or standing, no walking. Either 30 s still or 5 swipes completes it.', prog, progText };
+    if (bgWalk.length && (ctx === 'walk_held' || ctx === 'walk_swing')) return { title: ctx === 'walk_swing' ? 'Walking: hold the phone up in front of you' : 'Walking: keep holding it up', sub: 'Walking is learned with the phone held up, as when reading. 30 s of walking completes it.', prog, progText };
+    if (swipeModels) return { title: 'Use it normally: scroll, swipe or just hold it', sub: 'Sitting, standing or walking with it held up. 30 s in hand, 5 swipes or 30 s walking completes it.', prog, progText };
     const still = ELIGIBLE.has(ctx);
     return { title: still ? 'Hold it still…' : 'Hold it still (now: ' + (CTX_NAME[ctx] || 'moving').toLowerCase() + ')', sub: 'Sit or stand, read or scroll gently, no walking.',
       prog, progText };
@@ -1158,7 +1186,7 @@
     const walking = ctx === 'walk_held' || ctx === 'walk_swing';
     // verdict: the CURRENT pickup's own evidence decides; a put-down and pickup could be anyone, so earlier pickups are
     // added only when they point the same way as this one (they can strengthen a verdict, never create one)
-    const cur = occ && (occ.n || occ.cn || occ.swn) && occ.fused != null ? occ.fused : null;
+    const cur = occ && (occ.n || occ.cn || occ.swn || occ.gn) && occ.fused != null ? occ.fused : null;
     const prior = chain && occ && occ.chain === chain.id ? chain.done : 0;
     const ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
     const who = userName || 'there';
@@ -1166,13 +1194,13 @@
     if (!running) title = userName ? 'Signed in as ' + userName : 'Tap Start';
     else if (!model) title = 'Learning you, ' + who;
     else if (!occ) title = 'Pick the phone up, ' + who;
-    else if (ch == null) title = walking ? 'Walking: not scored yet' : 'Hold the phone still…';
+    else if (ch == null) title = walking ? 'Walking…' : 'Checking who is holding it…';
     else if (ch >= DECIDE) { title = 'Hello, ' + who; col = '#2E8B57'; }
     else if (ch <= -DECIDE) { title = 'Impostor'; col = '#C8462B'; }
     const odds = v => v >= 0 ? Math.min(9999, Math.exp(v)).toFixed(v > 4.6 ? 0 : 1) + ' to 1 for ' + who : Math.min(9999, Math.exp(-v)).toFixed(-v > 4.6 ? 0 : 1) + ' to 1 against';
     ui.verdict.textContent = title; ui.banner.style.background = col;
     ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.')
-      : ch == null ? (occ ? 'Judging whoever holds it now: needs about 5 s held still.' : '')
+      : ch == null ? (occ ? 'Judging whoever holds it now: needs about 5 s in hand.' : '')
       : 'This pickup ' + fmt(cur) + (ch !== cur ? ', with earlier pickups ' + fmt(ch) : '') + ': ' + odds(ch) + '.';
     const ns = nextStep();
     ui.nextTitle.textContent = ns.title;
@@ -1182,7 +1210,8 @@
     const nOcc = groupOcc(owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
     ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
       ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (model && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : '')) +
-      (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '');
+      (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '') +
+      (bgWalk.length ? ck(!!gaitModel, gaitModel ? 'Walking' : 'Walking ' + Math.min(ownerWalk.length, MIN_WIN) + ' of ' + MIN_WIN) : '');
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
     ui.runState.textContent = !running ? '● Stopped' : measuring ? '● Starting: measuring the sample rate' : '● Live · ' + rateHz + ' samples/s' + (training ? ' · training' : '');
     ui.runState.className = 'runstate' + (!running ? '' : measuring ? ' starting' : ' live');
@@ -1193,13 +1222,15 @@
     ui.rEnrol.textContent = occs.length;
     ui.rDays.textContent = new Set(owner.map(x => new Date(x.t).toDateString())).size;
     ui.rModel.textContent = training ? 'training' : model ? (model.eer4 != null ? (100 * model.eer4).toFixed(0) + '% EER' : 'trained') : 'none';
-    const hSub = !model ? 'Needs: ' + readyToTrain().why.join(', ') : occ && occ.n ? occ.n + ' still window(s) this pickup, mean score ' + (occ.sum / occ.n).toFixed(2) : 'Waits for 5 s held still';
+    const hSub = !model ? 'Needs: ' + readyToTrain().why.join(', ') : occ && occ.n ? occ.n + ' window(s) in hand this pickup, mean score ' + (occ.sum / occ.n).toFixed(2) : 'Waits for 5 s in hand';
     const cSub = !occ || !occ.verified ? 'Starts after a strong unlock; ends at put-down' : !occ.snap ? 'Snapshot ' + occ.snapWin.length + ' of ' + SNAP_WIN + ' windows' : occ.cont == null ? (model && model.ccalib ? 'Snapshot ready' : 'Snapshot ready, uncalibrated until trained') : occ.cn + ' window(s) against the snapshot';
     ui.experts.innerHTML =
       expertCard('Holding (grip, tilt, tremor)', occ ? occ.hold : null, hSub, !model) +
       expertCard('Continuity since unlock', occ ? occ.cont : null, cSub, !(occ && occ.snap)) +
       expertCard('This pickup, fused', occ ? occ.fused : null, 'Holding and continuity, correlation ' + ((model && model.rho != null ? model.rho : DEFAULT_RHO).toFixed(2)) + ' removed', !occ || occ.fused == null) +
-      expertCard('Gait', null, walking ? 'Walking now: gait expert not in this build (needs the 60 Hz check)' : 'Not in this build (needs the 60 Hz check)', true) +
+      expertCard('Walking (gait)', occ ? occ.gait : null, !bgWalk.length ? 'Load the walking background file (Setup) to turn this on'
+        : !gaitModel ? 'Learning: ' + ownerWalk.length + ' of ' + MIN_WIN + ' walking windows from confirmed pickups (' + groupOcc(ownerWalk).length + ' of ' + MIN_OCC + ' pickups)'
+        : ctx === 'walk_swing' ? 'Arm swinging: only walking with the phone held up is scored' : occ && occ.gSeen ? occ.gSeen + ' walking window(s) this pickup' : 'Scores walking with the phone held up', !(occ && occ.gait != null)) +
       expertCard('Swipes and scrolls', occ ? occ.swipe : null, !swipeModels ? 'Load the swipe models file (Setup) to turn this on' : !swWorkerOk ? 'Swipe detector could not start in this browser'
         : !swModel ? 'Learning: ' + ownerSw.length + ' of ' + MIN_SWIPES + ' swipes from confirmed pickups (' + groupOcc(ownerSw).length + ' of ' + MIN_OCC + ' pickups)'
         : occ ? occ.swSeen + ' swipe(s) or scroll(s) this pickup' : 'Scores swipes and scrolls while the phone is in hand', !(occ && occ.swipe != null));
@@ -1211,7 +1242,7 @@
       ', accel gain ' + calib.gain.toFixed(4) + ', gyro bias ' + calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (calib.accelSign > 0 ? '+' : '−') +
       ', gyro sign ' + (calib.gyroSign > 0 ? '+' : '−') + (gyroCorr != null ? ' (agreement ' + gyroCorr.toFixed(2) + ')' : '') + '. Passkey ' + (cred ? 'registered' : 'none') + '.';
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = 'Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
+    ui.dataDiag.textContent = 'Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     const local = bg.filter(r => r.src === 'this phone').length;
@@ -1243,8 +1274,8 @@
       ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8]].join(','))]);
   }
   function saveOccasions() {
-    download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr',
-      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe)].join(','))]);
+    download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr',
+      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe), h.walkWin || 0, num(h.gait)].join(','))]);
   }
 
   // ---------- controls ----------
@@ -1291,9 +1322,9 @@
   ui.smpCsv.addEventListener('click', saveSamples);
   ui.occCsv.addEventListener('click', saveOccasions);
   ui.delOwner.addEventListener('click', async () => { if (!confirm('Delete your enrolled windows, the model and the pickup history from this phone?')) return;
-    await DB.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe'); owner = []; ownerSw = []; swModel = null; await DB.set('swModel', null); model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
+    await DB.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe' || r.kind === 'owner_walk'); owner = []; ownerSw = []; ownerWalk = []; swModel = null; gaitModel = null; await DB.set('swModel', null); await DB.set('gaitModel', null); model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
   ui.delBg.addEventListener('click', async () => { if (!confirm('Delete all background windows (including people recorded on this phone)?')) return;
-    await DB.deleteWins(r => r.kind === 'bg' || r.kind === 'bg_swipe'); bg = []; bgSw = []; render(); status('Background deleted.'); });
+    await DB.deleteWins(r => r.kind === 'bg' || r.kind === 'bg_swipe' || r.kind === 'bg_walk'); bg = []; bgSw = []; bgWalk = []; render(); status('Background deleted.'); });
   document.addEventListener('visibilitychange', () => { if (document.hidden && running) { breakStream('page hidden'); prev = null; } });
   for (const el of [ui.ownerCode, ui.otherCode]) el.addEventListener('change', () => DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]));
   // fake sign-in: a name for the greeting only; the motion model is what decides
@@ -1311,14 +1342,14 @@
   (async () => {
     ui.ver.textContent = 'v' + VERSION;
     try {
-      const [c, cr, m, h, codes, wins, nm, sm, swm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel')]);
-      swipeModels = sm || null; swModel = swm || null; if (swipeModels) startSwipeWorker();
+      const [c, cr, m, h, codes, wins, nm, sm, swm, gm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel')]);
+      swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
       if (c) calib = { ...calib, ...c };
       cred = cr || null; model = m || null; history = h || [];
       if (codes) { ui.ownerCode.value = codes[0]; ui.otherCode.value = codes[1]; }
-      for (const w of wins || []) ({ owner, bg, owner_swipe: ownerSw, bg_swipe: bgSw })[w.kind || 'bg'].push(w);
-      ownerSw.sort((a, b) => a.t - b.t);
+      for (const w of wins || []) ({ owner, bg, owner_swipe: ownerSw, bg_swipe: bgSw, owner_walk: ownerWalk, bg_walk: bgWalk })[w.kind || 'bg'].push(w);
+      ownerSw.sort((a, b) => a.t - b.t); ownerWalk.sort((a, b) => a.t - b.t);
       owner.sort((a, b) => a.t - b.t);
     } catch (err) { status('Storage unavailable: ' + err.message); }
     ui.signin.hidden = !!userName;
