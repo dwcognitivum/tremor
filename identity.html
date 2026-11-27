@@ -146,7 +146,7 @@
 
 <section class="results" id="testRes" hidden>
   <h2>Test results</h2>
-  <div class="tablewrap"><table><thead><tr><th>round</th><th>who</th><th>held s</th><th>verdict</th><th>evidence</th></tr></thead><tbody id="testBody"></tbody></table></div>
+  <div class="tablewrap"><table><thead><tr><th>round</th><th>who</th><th>held s</th><th>verdict</th><th>evidence</th><th>first verdict</th></tr></thead><tbody id="testBody"></tbody></table></div>
   <div class="row"><button class="secondary" id="testCsvBtn">Save results</button></div>
 </section>
 
@@ -238,7 +238,7 @@
 
 <script>
 (() => {
-  const VERSION = 16;
+  const VERSION = 17;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -897,7 +897,8 @@
     occ.end = wall; lastPutDown = wall;
     chain.done += occ.fused || 0; chain.n++;
     const row = { id: occ.id, start: occ.start, held: occ.held, n: occ.n, holder: occ.holder, person: occ.person, verified: occ.verified,
-      hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled, swipes: occ.swSeen, swipe: occ.swipe, walkWin: occ.gSeen, gait: occ.gait };
+      hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled, swipes: occ.swSeen, swipe: occ.swipe, walkWin: occ.gSeen, gait: occ.gait,
+      idS: occ.idAt != null ? Math.round((occ.idAt - occ.start) / 1000) : null, idVerdict: occ.idVerdict || '' };
     history.unshift(row); if (history.length > 200) history.pop();
     DB.set('history', history);
     const learned = occ.enrolled > 0 || occ.swEnrolled > 0 || occ.gEnrolled > 0 || (occ.holder === 'other' && (occ.elig > 0 || occ.swSeen > 0 || occ.gSeen > 0));   // new owner data, or someone else on this phone
@@ -1182,7 +1183,8 @@
     if (o.elig < 2) { test.note = 'That hold was under 10 s still, so this round is repeated.'; render(); return; }
     const r = test.rounds[test.i], v = o.fused;
     test.results.push({ round: test.i + 1, who: r.who === 'owner' ? (userName || 'owner') : r.code, owner: r.who === 'owner', held: Math.round(o.elig * HOP / FS),
-      evidence: v, verdict: v == null ? 'no score' : v >= DECIDE ? 'Hello' : v <= -DECIDE ? 'Impostor' : 'Not sure' });
+      evidence: v, verdict: v == null ? 'no score' : v >= DECIDE ? 'Hello' : v <= -DECIDE ? 'Impostor' : 'Not sure',
+      idS: o.idAt != null ? Math.round((o.idAt - o.start) / 1000) : null, idVerdict: o.idVerdict || '' });
     test.note = ''; test.i++;
     if (test.i >= test.rounds.length) {
       const t = test, ok = t.results.filter(x => x.owner ? x.verdict === 'Hello' : x.verdict === 'Impostor').length;
@@ -1202,13 +1204,13 @@
     const t = test || lastTest;
     ui.testRes.hidden = !t;
     if (!t) return;
-    ui.testBody.innerHTML = t.results.map(x => '<tr><td>' + x.round + '</td><td>' + x.who + '</td><td>' + x.held + '</td><td>' + x.verdict + '</td><td>' + fmt(x.evidence) + '</td></tr>').join('') +
-      (test ? '<tr><td>' + (test.i + 1) + '</td><td>' + (test.rounds[test.i].who === 'owner' ? (userName || 'owner') : test.code) + '</td><td colspan="3">in progress</td></tr>' : '');
+    ui.testBody.innerHTML = t.results.map(x => '<tr><td>' + x.round + '</td><td>' + x.who + '</td><td>' + x.held + '</td><td>' + x.verdict + '</td><td>' + fmt(x.evidence) + '</td><td>' + (x.idS != null ? x.idVerdict + ' at ' + x.idS + ' s' : 'none') + '</td></tr>').join('') +
+      (test ? '<tr><td>' + (test.i + 1) + '</td><td>' + (test.rounds[test.i].who === 'owner' ? (userName || 'owner') : test.code) + '</td><td colspan="4">in progress</td></tr>' : '');
   }
   function saveTest() {
     const t = test || lastTest; if (!t) return;
-    download('identity_v' + VERSION + '_test_' + stamp() + '.csv', ['round,who,is_owner,held_s,verdict,evidence',
-      ...t.results.map(x => [x.round, x.who, x.owner ? 1 : 0, x.held, x.verdict, num(x.evidence)].join(','))]);
+    download('identity_v' + VERSION + '_test_' + stamp() + '.csv', ['round,who,is_owner,held_s,verdict,evidence,first_verdict,seconds_to_first_verdict',
+      ...t.results.map(x => [x.round, x.who, x.owner ? 1 : 0, x.held, x.verdict, num(x.evidence), x.idVerdict || '', x.idS != null ? x.idS : ''].join(','))]);
   }
 
   // ---------- next step: one plain instruction for what to do now ----------
@@ -1286,7 +1288,7 @@
     }
     document.getElementById('moeFused').textContent = occ && occ.fused != null ? fmt(occ.fused) + ' this pickup' : 'no evidence yet';
     const t = verdictLLR == null ? (model ? 'Not sure yet' : 'Learning') : verdictLLR >= DECIDE ? 'Hello' : verdictLLR <= -DECIDE ? 'Impostor' : 'Not sure';
-    const vt = document.getElementById('moeVerdictT'); vt.textContent = t;
+    const vt = document.getElementById('moeVerdictT'); vt.textContent = t + (occ && occ.idAt != null ? ' · ' + Math.round((occ.idAt - occ.start) / 1000) + ' s' : '');
     vt.style.color = t === 'Hello' ? 'var(--good)' : t === 'Impostor' ? 'var(--mark)' : 'var(--ink)';
   }
 
@@ -1301,6 +1303,10 @@
     const cur = occ && (occ.n || occ.cn || occ.swn || occ.gn) && occ.fused != null ? occ.fused : null;
     const prior = chain && occ && occ.chain === chain.id ? chain.done : 0;
     const ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
+    // time to identify: seconds from the pickup to this pickup's first Hello or Impostor
+    if (occ && model && ch != null && occ.idAt == null && Math.abs(ch) >= DECIDE) { occ.idAt = Date.now(); occ.idVerdict = ch > 0 ? 'Hello' : 'Impostor'; }
+    const idS = occ && occ.idAt != null ? Math.round((occ.idAt - occ.start) / 1000) : null;
+    const timing = !running || !occ || !model ? '' : idS != null ? ' Identified in ' + idS + ' s.' : ' Checking… ' + Math.round((Date.now() - occ.start) / 1000) + ' s.';
     const who = userName || 'there';
     let title = 'Not sure it is you, ' + who, col = '#5E6B7C';
     if (!running) title = userName ? 'Signed in as ' + userName : 'Tap Start';
@@ -1312,8 +1318,8 @@
     const odds = v => v >= 0 ? Math.min(9999, Math.exp(v)).toFixed(v > 4.6 ? 0 : 1) + ' to 1 for ' + who : Math.min(9999, Math.exp(-v)).toFixed(-v > 4.6 ? 0 : 1) + ' to 1 against';
     ui.verdict.textContent = title; ui.banner.style.background = col;
     ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.')
-      : ch == null ? (occ ? 'Judging whoever holds it now: needs about 5 s in hand.' : '')
-      : 'This pickup ' + fmt(cur) + (ch !== cur ? ', with earlier pickups ' + fmt(ch) : '') + ': ' + odds(ch) + '.';
+      : ch == null ? (occ ? 'Judging whoever holds it now: needs about 5 s in hand.' + timing : '')
+      : 'This pickup ' + fmt(cur) + (ch !== cur ? ', with earlier pickups ' + fmt(ch) : '') + ': ' + odds(ch) + '.' + timing;
     renderMoE(ch);
     const ns = nextStep();
     ui.nextTitle.textContent = ns.title;
@@ -1388,8 +1394,8 @@
       ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8]].join(','))]);
   }
   function saveOccasions() {
-    download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr',
-      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe), h.walkWin || 0, num(h.gait)].join(','))]);
+    download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr,first_verdict,seconds_to_first_verdict',
+      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe), h.walkWin || 0, num(h.gait), h.idVerdict || '', h.idS != null ? h.idS : ''].join(','))]);
   }
 
   // ---------- controls ----------
