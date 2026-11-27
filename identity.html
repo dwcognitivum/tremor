@@ -238,7 +238,7 @@
 
 <script>
 (() => {
-  const VERSION = 15;
+  const VERSION = 16;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1272,10 +1272,10 @@
     const routes = !running || !occ ? [] : walking ? (ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(occ.snap ? ['continuity'] : []), ...(swipeModels ? ['swipes'] : [])] : [];
     document.getElementById('moeRoute').textContent = running ? 'routes to: ' + (routes.length ? routes.join(' · ') : 'none (' + (!occ ? 'not in hand' : walking ? 'arm swinging' : 'moving') + ')') : '';
     const ex = [
-      ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? 'learning ' + Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC : occ && occ.n ? occ.n + ' windows' : 'ready'],
-      ['exCont', !!(occ && occ.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, occ && occ.verified ? (occ.snap ? (occ.cn ? occ.cn + ' windows' : 'snapshot') : 'snapshot ' + occ.snapWin.length + '/' + SNAP_WIN) : 'after unlock'],
-      ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? 'learning ' + Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching'],
-      ['exWalk', !!gaitModel, routes.includes('walking'), occ ? occ.gait : null, !bgWalk.length ? 'no background' : !gaitModel ? 'learning ' + Math.min(ownerWalk.length, MIN_WIN) + '/' + MIN_WIN : occ && occ.gSeen ? occ.gSeen + ' windows' : 'ready'],
+      ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC + ' pickups' : occ && occ.n ? occ.n + ' windows' : 'ready'],
+      ['exCont', !!(occ && occ.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, occ && occ.verified ? (occ.snap ? (occ.cn ? occ.cn + ' windows' : 'ready') : 'snap ' + occ.snapWin.length + '/' + SNAP_WIN) : 'after unlock'],
+      ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching'],
+      ['exWalk', !!gaitModel, routes.includes('walking'), occ ? occ.gait : null, !bgWalk.length ? 'no data' : !gaitModel ? Math.min(ownerWalk.length, MIN_WIN) + '/' + MIN_WIN : occ && occ.gSeen ? occ.gSeen + ' windows' : 'ready'],
     ];
     for (const [id, trained, routed, v, sub] of ex) {
       const el = document.getElementById(id);
