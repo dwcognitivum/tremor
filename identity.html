@@ -238,7 +238,7 @@
 
 <script>
 (() => {
-  const VERSION = 17;
+  const VERSION = 18;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -955,7 +955,29 @@
   const cap = v => Math.max(-LLR_CAP, Math.min(LLR_CAP, v));
   // evidence from k windows may not exceed 1.5 sqrt(k): ~1.5 from one window, the full 6 only after ~16 windows (~40 s).
   // A calibration fitted on few, perfectly separated pickups is nearly vertical; this keeps one window from deciding.
-  const llrB = (c, s, k) => { const v = llrOf(c, s, k); if (v == null) return null; const b = Math.min(LLR_CAP, 1.5 * Math.sqrt(k)); return Math.max(-b, Math.min(b, v)); };
+  // The per-window coefficient is adaptive (speedTier): it loosens only as the model earns it.
+  const llrB = (c, s, k) => { const v = llrOf(c, s, k); if (v == null) return null; const b = Math.min(LLR_CAP, speedTier().a * Math.sqrt(k)); return Math.max(-b, Math.min(b, v)); };
+  // verdict speed: how much one window may say. A verdict (|evidence| >= 2.3) needs 2.3 / a squared windows; the first
+  // window ends ~5 s after pickup and another follows every 2.56 s.
+  //   careful   a 1.5: 3 windows, ~10 s   (default)
+  //   faster    a 1.7: 2 windows, ~7.5 s  (8+ confirmed pickups on 2+ days, and 2+ other people recorded on this phone)
+  //   fastest   a 2.4: 1 window,  ~5 s    (as faster, and the leave-one-out error estimate at 10 s below 5%)
+  let tierCache = null, tierAt = 0;
+  function speedTier() {
+    if (tierCache && Date.now() - tierAt < 5000) return tierCache;
+    const nOcc = groupOcc(owner).length, days = new Set(owner.map(x => new Date(x.t).toDateString())).size;
+    const others = new Set(bg.filter(r => r.src === 'this phone').map(r => r.person)).size;
+    const earned = nOcc >= 8 && days >= 2 && others >= 2, best = earned && model && model.eer4 != null && model.nOcc >= 8 && model.eer4 < 0.05;
+    const need = [];
+    if (nOcc < 8) need.push((8 - nOcc) + ' more confirmed pickups');
+    if (days < 2) need.push('pickups on ' + (2 - days) + ' more day' + (2 - days > 1 ? 's' : ''));
+    if (others < 2) need.push((2 - others) + ' more other person' + (2 - others > 1 ? 's' : '') + ' on this phone');
+    tierCache = best ? { a: 2.4, secs: 5, name: 'fastest', next: '' }
+      : earned ? { a: 1.7, secs: 7.5, name: 'faster', next: 'fastest once the estimated error is below 5%' + (model && model.eer4 != null ? ' (now ' + (100 * model.eer4).toFixed(0) + '%)' : '') }
+      : { a: 1.5, secs: 10, name: 'careful', next: 'faster after ' + need.join(', ') };
+    tierAt = Date.now();
+    return tierCache;
+  }
   // experts overlap (same hand, same phone), so correlated evidence is discounted: holding + continuity by their measured
   // correlation, then swipes by RHO_SWIPE (grip vs swipe evidence correlated 0.55-0.71 in the research)
   function fuse(h, c, s, g) {
@@ -1329,6 +1351,7 @@
     const nOcc = groupOcc(owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
     ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
       ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (!model ? '' : model.nOcc >= 8 && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : ' · est. error after 8 pickups')) +
+      ck(speedTier().name !== 'careful', 'Speed ~' + speedTier().secs + ' s') +
       (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '') +
       (bgWalk.length ? ck(!!gaitModel, gaitModel ? 'Walking' : 'Walking ' + Math.min(ownerWalk.length, MIN_WIN) + ' of ' + MIN_WIN) : '');
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
@@ -1362,7 +1385,7 @@
       ', gyro axes x=' + 'αβγ'[calib.gmap[0]] + ' y=' + 'αβγ'[calib.gmap[1]] + ' z=' + 'αβγ'[calib.gmap[2]] + (calib.gsign < 0 ? ' (negated)' : '') +
       (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.';
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = 'Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
+    ui.dataDiag.textContent = 'Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     const local = bg.filter(r => r.src === 'this phone').length;
