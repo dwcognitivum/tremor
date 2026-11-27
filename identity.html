@@ -254,7 +254,7 @@
 
 <script>
 (() => {
-  const VERSION = 19;
+  const VERSION = 20;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -264,7 +264,8 @@
   const ELIGIBLE = new Set(['still', 'flat']);               // contexts the holding expert scores (H-MOG seated holding)
   const ELIGIBLE_FRAC = 0.8;                                  // share of a window's context ticks that must be eligible
   const GAP_END_S = 15;                                       // a pause in motion data longer than this ends the pickup
-  const PUTDOWN_S = 3;                                        // on a surface this long ends a pickup
+  const PUTDOWN_S = 2;                                        // on a surface this long ends a pickup
+  const SURFACE_TC = 0.3;                                     // s: fast average used only for the on-a-surface test (put-down seen in ~3-4 s)
   const CHAIN_RESET_S = 120;                                  // put down longer than this: evidence starts afresh
   const MIN_OCC = 3, MIN_WIN = 24, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
   const DEFAULT_RHO = 0.7;                                    // holding vs continuity correlation until measured
@@ -841,7 +842,7 @@
   const sq3 = v => v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
   function ctxReset() {
     F = { lf: chain3(0.3, 4), a412: chain3(4, 12), g412: chain3(4, 12), step: [biquad('hp', 0.5, FS, 0.7071), biquad('lp', 3, FS, 0.7071)] };
-    ema = { lf: 0, g412: 0, a412: 0 }; grav = null; gravFast = null; tiltBuf = [];
+    ema = { lf: 0, g412: 0, a412: 0, lfF: 0, g412F: 0 }; grav = null; gravFast = null; tiltBuf = [];
     stepS = { p1: 0, p2: 0, t1: 0, lastT: -10, peakEma: 0, times: [] }; lastWalkT = -10; lastSwingT = -10; lastCadence = 0; vehEma = 0; inVehicle = false; ctx = 'none';
   }
   function ctxSample(c, lin) {
@@ -854,6 +855,7 @@
     const la = lin || gv.map((v, i) => v - grav[i]);   // the sensor's linear acceleration, else gravity removed
     const lfv = run3(F.lf, la), a412 = run3(F.a412, la), g412 = run3(F.g412, gyr), k = 1 / FS;
     ema.lf += (sq3(lfv) - ema.lf) * k; ema.a412 += (sq3(a412) - ema.a412) * k; ema.g412 += (sq3(g412) - ema.g412) * k;
+    const kF = 1 / (SURFACE_TC * FS); ema.lfF += (sq3(lfv) - ema.lfF) * kF; ema.g412F += (sq3(g412) - ema.g412F) * kF;
     let sv = Math.hypot(...la); for (const b of F.step) sv = b.run(sv);
     const thresh = Math.max(0.3, 0.3 * stepS.peakEma);
     if (stepS.p1 > stepS.p2 && stepS.p1 >= sv && stepS.p1 > thresh && (stepS.t1 - stepS.lastT) > 0.25) {
@@ -881,7 +883,9 @@
     // identity gate: in hand = not on a surface, not walking, movement below HELD_LF_MAX. No gyro-shake limits and no vehicle
     // rule here: 71% of seated H-MOG phone use is above the context page's 2 deg/s 'still' limit (median 3.5 deg/s), and a
     // hand using the phone reads as a vehicle by that rule. The holding expert is trained on all of that use.
-    if (lf < SURFACE_LF && tremG < SURFACE_TREMOR) return 'surface';
+    // on a surface: the fast averages, so the bump of putting it down fades in ~1.5 s (a hand is never this quiet: the
+    // steadiest 10% of seated H-MOG holding has ~0.9 deg/s of 4-12 Hz gyro, against the 0.2 limit)
+    if (Math.sqrt(ema.lfF) < SURFACE_LF && Math.sqrt(ema.g412F) < SURFACE_TREMOR) return 'surface';
     if (walking) return swinging ? 'walk_swing' : 'walk_held';
     if (lf > SWING_LF && swing > 5) return 'walk_swing';
     if (lf > HELD_LF_MAX) return 'moving';
