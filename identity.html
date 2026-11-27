@@ -81,6 +81,8 @@
   .node.on { border-color: var(--ink-2); }
   .node.fire.pos { animation: firepos 0.9s ease-out; } .node.fire.neg { animation: fireneg 0.9s ease-out; }
   @keyframes firepos { 0% { background: #BFE3CD; border-color: var(--good); } 100% { background: #fff; } }
+  .node.fire.seen { animation: fireseen 0.6s ease-out; }
+  @keyframes fireseen { 0% { background: #E4E4E0; border-color: var(--ink-2); } 100% { background: #fff; } }
   @keyframes fireneg { 0% { background: #F3C9BF; border-color: var(--mark); } 100% { background: #fff; } }
   .mini { position: relative; height: 5px; background: var(--grid); border-radius: 3px; margin-top: 3px; }
   .mini::after { content: ""; position: absolute; left: 50%; top: -1px; bottom: -1px; width: 1px; background: var(--rule); }
@@ -226,6 +228,7 @@
     <button class="secondary" id="winCsvBtn" disabled>Save windows CSV</button>
     <button class="secondary" id="smpCsvBtn" disabled>Save samples CSV</button>
     <button class="secondary" id="occCsvBtn" disabled>Save pickups CSV</button>
+    <button class="secondary" id="swCsvBtn" disabled>Save swipes CSV</button>
   </div>
 </details>
 
@@ -254,7 +257,7 @@
 
 <script>
 (() => {
-  const VERSION = 20;
+  const VERSION = 21;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -678,7 +681,7 @@
     hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), runState: $('runState'), warn: $('warn'), nextTitle: $('nextTitle'), nextSub: $('nextSub'), nextProg: $('nextProg'),
     nextBar: $('nextBar'), nextBtn: $('nextBtn'), checks: $('checks'), testBtn: $('testBtn'), testRes: $('testRes'), testBody: $('testBody'),
     testCsv: $('testCsvBtn'), tapStart: $('tapStart'),
-    occBody: document.querySelector('#occTable tbody'), winCsv: $('winCsvBtn'), smpCsv: $('smpCsvBtn'), occCsv: $('occCsvBtn'),
+    occBody: document.querySelector('#occTable tbody'), winCsv: $('winCsvBtn'), smpCsv: $('smpCsvBtn'), occCsv: $('occCsvBtn'), swCsv: $('swCsvBtn'),
     cal: $('calBtn'), reg: $('regBtn'), bg: $('bgBtn'), bgFile: $('bgFile'), train: $('trainBtn'), diag: $('diag'), dataDiag: $('dataDiag'),
     delOwner: $('delOwnerBtn'), delBg: $('delBgBtn'), ver: $('ver'), signin: $('signin'), nameIn: $('nameIn'), signBtn: $('signBtn'), signOut: $('signOutBtn') };
   let userName = '';
@@ -1030,9 +1033,10 @@
   function swipeWorkerMain() {
     const STEP = 4, H = 32, CTX = 128, KEEP = 700;   // detector every 40 ms (as good as 20 ms on Oxford), smoothed over 3 frames = 120 ms
     let buf = [], base = 0, next = null, ps = [], open = null, pending = [], thr = 0.9;
-    const finalize = sg => { if (sg && sg.s1 - sg.s0 >= 8) pending.push(sg.s0); };
-    function frame(r, on) {   // streaming version of hmog_gesturedet.segments: gaps <= 100 ms merged, kept if >= 80 ms
-      if (on) { if (open && r - open.s1 <= 10) open.s1 = r; else { finalize(open); open = { s0: r, s1: r }; } }
+    const finalize = sg => { if (sg && sg.s1 - sg.s0 >= 8) pending.push(sg); };
+    function frame(r, p) {   // streaming version of hmog_gesturedet.segments: gaps <= 100 ms merged, kept if >= 80 ms
+      const on = p >= thr;
+      if (on) { if (open && r - open.s1 <= 10) { open.s1 = r; open.pmax = Math.max(open.pmax, p); } else { finalize(open); open = { s0: r, s1: r, pmax: p }; } }
       else if (open && r - open.s1 > 10) { finalize(open); open = null; }
     }
     function reset(i0) { buf = []; base = i0; next = null; ps = []; open = null; pending = []; }
@@ -1049,16 +1053,16 @@
         const r = next; next += STEP;
         const p = m.allow ? SWIPE.pGesture(buf.slice(r - H - base, r + H - base), H) : 0;
         ps.push([r, p]);
-        if (ps.length >= 3) { const [a, b, c] = ps.slice(-3); frame(b[0], (a[1] + b[1] + c[1]) / 3 >= thr); }
+        if (ps.length >= 3) { const [a, b, c] = ps.slice(-3); frame(b[0], (a[1] + b[1] + c[1]) / 3); }
         if (ps.length > 3) ps.shift();
       }
-      while (pending.length && pending[0] + CTX <= end) {
-        const o = pending.shift();
-        if (o - CTX >= base) { const f = SWIPE.features(buf.slice(o - CTX - base, o + CTX - base), CTX, FEAT.gripNodev); postMessage({ type: 'swipe', o, f }, [f.buffer]); }
+      while (pending.length && pending[0].s0 + CTX <= end) {
+        const sg = pending.shift(), o = sg.s0;
+        if (o - CTX >= base) { const f = SWIPE.features(buf.slice(o - CTX - base, o + CTX - base), CTX, FEAT.gripNodev); postMessage({ type: 'swipe', o, f, pmax: sg.pmax, dur: (sg.s1 - sg.s0) * 10 }, [f.buffer]); }
       }
       let keepFrom = end - KEEP;
       if (open) keepFrom = Math.min(keepFrom, open.s0 - CTX - 2);
-      if (pending.length) keepFrom = Math.min(keepFrom, pending[0] - CTX - 2);
+      if (pending.length) keepFrom = Math.min(keepFrom, pending[0].s0 - CTX - 2);
       if (keepFrom > base) { buf = buf.slice(keepFrom - base); base = keepFrom; }
     };
   }
@@ -1068,7 +1072,7 @@
       const part = (a, b) => PAGE_SRC.slice(PAGE_SRC.indexOf(a), PAGE_SRC.indexOf(b));
       const src = part('// ===== FEATURES-BEGIN', '// ===== FEATURES-END') + '\n' + part('// ===== SWIPE-BEGIN', '// ===== SWIPE-END') + '\n(' + swipeWorkerMain.toString() + ')();';
       swWorker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
-      swWorker.onmessage = e => { if (e.data.type === 'swipe') onSwipe(e.data.o, e.data.f); else if (e.data.type === 'error') { swWorkerOk = false; status('Swipe models: ' + e.data.error); } };
+      swWorker.onmessage = e => { if (e.data.type === 'swipe') onSwipe(e.data.o, e.data.f, e.data); else if (e.data.type === 'error') { swWorkerOk = false; status('Swipe models: ' + e.data.error); } };
       swWorker.onerror = e => { swWorkerOk = false; status('Swipe detector stopped: ' + (e.message || 'error')); };
       swWorker.postMessage({ type: 'load', models: swipeModels });
     } catch (err) { swWorkerOk = false; status('Swipe detector could not start: ' + err.message); }
@@ -1082,8 +1086,12 @@
     swWorker.postMessage({ type: 'samples', i0: swIdx, n, data, allow }, [data.buffer]);
     swIdx += n; swChunk = [];
   }
-  function onSwipe(o, f) {
+  const swipeLog = [];   // every detection, for the CSV: is the detector firing on plain holding?
+  function onSwipe(o, f, d) {
     if (!occ) return;
+    const logRow = { wall: Date.now(), o, occ: occ.id, ctx, reading: rd.open ? 1 : 0, pmax: d.pmax, dur: d.dur, holder, score: null, llr: null };
+    swipeLog.push(logRow); if (swipeLog.length > 20000) swipeLog.splice(0, 10000);
+    ui.swCsv.disabled = false;
     fire('exSwipe', null);
     occ.swSeen++;
     const rec = { person: personCode(), occ: occ.id, t: Date.now(), f };
@@ -1092,7 +1100,7 @@
       if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); DB.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
     }
     if (holder === 'other') { bgSw.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_swipe', src: 'this phone', ...rec }]); }
-    if (swModel) { occ.swsum += score(swModel, f); occ.swn++; occ.swipe = swModel.calib ? llrB(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; fire('exSwipe', occ.swipe); }
+    if (swModel) { logRow.score = score(swModel, f); occ.swsum += logRow.score; occ.swn++; occ.swipe = swModel.calib ? llrB(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; logRow.llr = occ.swipe; fire('exSwipe', occ.swipe); }
     occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     render();
   }
@@ -1344,8 +1352,8 @@
   // ---------- live mixture-of-experts panel: gate, experts (off / learning / on / firing), fusion, verdict ----------
   function fire(id, v) {   // flash an expert when it produces evidence: green or red by its sign
     const el = document.getElementById(id); if (!el) return;
-    el.classList.remove('fire', 'pos', 'neg'); void el.offsetWidth;
-    el.classList.add('fire', v == null || v >= 0 ? 'pos' : 'neg');
+    el.classList.remove('fire', 'pos', 'neg', 'seen'); void el.offsetWidth;
+    el.classList.add('fire', v == null ? 'seen' : v >= 0 ? 'pos' : 'neg');   // grey: seen but no evidence; green/red: evidence
   }
   function miniBar(el, v) {
     const i = el.querySelector('.mini i');
@@ -1364,7 +1372,7 @@
     const ex = [
       ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC + ' pickups' : occ && occ.n ? occ.n + ' windows' : 'ready'],
       ['exCont', !!(occ && occ.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, occ && occ.verified ? (occ.snap ? (occ.cn ? occ.cn + ' windows' : 'ready') : 'snap ' + occ.snapWin.length + '/' + SNAP_WIN) : 'after unlock'],
-      ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching'],
+      ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : (occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching')],
       ['exWalk', !!gaitModel, routes.includes('walking'), occ ? occ.gait : null, !bgWalk.length ? 'no data' : !gaitModel ? Math.min(ownerWalk.length, MIN_WIN) + '/' + MIN_WIN : occ && occ.gSeen ? occ.gSeen + ' windows' : 'ready'],
     ];
     for (const [id, trained, routed, v, sub] of ex) {
@@ -1488,6 +1496,11 @@
       ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe), h.walkWin || 0, num(h.gait), h.idVerdict || '', h.idS != null ? h.idS : ''].join(','))]);
   }
 
+  function saveSwipes() {   // one row per detected swipe or scroll: time, context, reading mode, detector peak, length, model score
+    download('identity_v' + VERSION + '_swipes_' + stamp() + '.csv', ['wall_ms,onset_i100,occasion,context,reading,det_peak,dur_ms,holder,swipe_score,swipe_llr',
+      ...swipeLog.map(r => [r.wall, r.o, r.occ, r.ctx, r.reading, r.pmax.toFixed(4), r.dur, r.holder, num(r.score), num(r.llr)].join(','))]);
+  }
+
   // ---------- controls ----------
   async function start() {
     if (running) { stop(); return; }
@@ -1532,6 +1545,7 @@
   ui.winCsv.addEventListener('click', saveWindows);
   ui.smpCsv.addEventListener('click', saveSamples);
   ui.occCsv.addEventListener('click', saveOccasions);
+  ui.swCsv.addEventListener('click', saveSwipes);
   ui.delOwner.addEventListener('click', async () => { if (!confirm('Delete your enrolled windows, the model and the pickup history from this phone?')) return;
     await DB.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe' || r.kind === 'owner_walk'); owner = []; ownerSw = []; ownerWalk = []; swModel = null; gaitModel = null; await DB.set('swModel', null); await DB.set('gaitModel', null); model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
   ui.delBg.addEventListener('click', async () => { if (!confirm('Delete all background windows (including people recorded on this phone)?')) return;
