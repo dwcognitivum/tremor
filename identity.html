@@ -257,7 +257,7 @@
 
 <script>
 (() => {
-  const VERSION = 22;
+  const VERSION = 23;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -502,9 +502,24 @@
     }
     // weighted L2 logistic regression by Newton steps: lam/2 |w|^2 + sum sw * logloss (bias unpenalised); lam = 1/C as sklearn.
     // init: starting coefficients (warm start). The objective is strictly convex, so the start changes the speed, not the answer.
+    // Every step must lower the objective (halved until it does; a far-off start once sent the bias to -1.4e10 because a
+    // saturated model's Hessian is ~0 in the bias), and a start worse than zero is dropped. Convex: the answer is unchanged.
+    function objective(X, y, sw, lam, beta, d) {
+      let f = 0;
+      for (let i = 0; i < X.length; i++) {
+        const x = X[i]; let z = beta[d]; for (let j = 0; j < d; j++) z += beta[j] * x[j];
+        f += sw[i] * (y[i] ? (z > 0 ? Math.log1p(Math.exp(-z)) : -z + Math.log1p(Math.exp(z))) : (z > 0 ? z + Math.log1p(Math.exp(-z)) : Math.log1p(Math.exp(z))));
+      }
+      let r = 0; for (let j = 0; j < d; j++) r += beta[j] * beta[j];
+      return f + lam / 2 * r;
+    }
     function fitLR(X, y, sw, lam, iters = 30, init = null) {
       const n = X.length, d = X[0].length, D = d + 1, xa = new Float64Array(D);
-      const beta = init && init.length === D ? Float64Array.from(init) : new Float64Array(D);
+      let beta = new Float64Array(D), fCur = objective(X, y, sw, lam, beta, d);
+      if (init && init.length === D && init.every(Number.isFinite)) {
+        const b0 = Float64Array.from(init), f0 = objective(X, y, sw, lam, b0, d);
+        if (f0 < fCur) { beta = b0; fCur = f0; }
+      }
       let it = 0;
       for (; it < iters; it++) {
         const g = new Float64Array(D), H = new Float64Array(D * D);
@@ -517,8 +532,16 @@
         }
         for (let j = 0; j < d; j++) { g[j] += lam * beta[j]; H[j * D + j] += lam; }
         H[d * D + d] += 1e-9;
-        const step = cholSolve(H, g, D);
-        let mx = 0; for (let j = 0; j < D; j++) { beta[j] -= step[j]; mx = Math.max(mx, Math.abs(step[j])); }
+        const step = cholSolve(H, g, D), cand = new Float64Array(D);
+        let t = 1, fNew = Infinity;
+        for (let h = 0; h < 40; h++, t /= 2) {
+          for (let j = 0; j < D; j++) cand[j] = beta[j] - t * step[j];
+          fNew = objective(X, y, sw, lam, cand, d);
+          if (fNew <= fCur) break;
+        }
+        if (!(fNew <= fCur)) { it++; break; }   // no step lowers the objective: at the minimum to rounding
+        let mx = 0; for (let j = 0; j < D; j++) mx = Math.max(mx, Math.abs(t * step[j]));
+        beta = cand; fCur = fNew;
         if (mx < TOL) { it++; break; }
       }
       return { w: beta.subarray(0, d), b: beta[d], iters: it };
@@ -1581,6 +1604,13 @@
       for (const w of wins || []) ({ owner, bg, owner_swipe: ownerSw, bg_swipe: bgSw, owner_walk: ownerWalk, bg_walk: bgWalk })[w.kind || 'bg'].push(w);
       ownerSw.sort((a, b) => a.t - b.t); ownerWalk.sort((a, b) => a.t - b.t);
       owner.sort((a, b) => a.t - b.t);
+      // models trained before v23 could carry a runaway bias (the swipe model's was -1.4e10): drop them and retrain
+      const broken = x => x && !(Number.isFinite(x.b) && Math.abs(x.b) < 1000 && Array.from(x.w || []).every(v => Number.isFinite(v) && Math.abs(v) < 1000));
+      const dropped = [];
+      if (broken(model)) { model = null; DB.set('model', null); dropped.push('holding'); }
+      if (broken(swModel)) { swModel = null; DB.set('swModel', null); dropped.push('swipes'); }
+      if (broken(gaitModel)) { gaitModel = null; DB.set('gaitModel', null); dropped.push('walking'); }
+      if (dropped.length) { status('Broken ' + dropped.join(', ') + ' model dropped; retraining from your saved data.'); setTimeout(() => train(false), 500); }
     } catch (err) { status('Storage unavailable: ' + err.message); }
     ui.signin.hidden = !!userName;
     renderTable(); render();
