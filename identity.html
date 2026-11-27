@@ -194,7 +194,7 @@
 
 <script>
 (() => {
-  const VERSION = 11;
+  const VERSION = 12;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -623,7 +623,10 @@
   let userName = '';
   const status = m => { ui.status.textContent = m; };
 
-  let calib = { restS: [], gain: 1, bias: [0, 0, 0], accelSign: IOS ? -1 : 1, gyroSign: 1 };   // restS: [|g|, gx, gy, gz] per rest second
+  // gyro axes: which of rotationRate (alpha, beta, gamma) is the phone's x, y, z. The spec (and Chrome) has alpha about z,
+  // beta about x, gamma about y; Safari passes iOS's x, y, z through as alpha, beta, gamma. gyroCheck confirms or corrects it.
+  const GMAP_DEFAULT = IOS ? [0, 1, 2] : [1, 2, 0];
+  let calib = { restS: [], gain: 1, bias: [0, 0, 0], accelSign: IOS ? -1 : 1, gmap: GMAP_DEFAULT, gsign: 1 };   // restS: [|g|, gx, gy, gz] per rest second
   let cred = null, model = null, owner = [], bg = [];   // owner / bg: windows {person, occ, t, f}
   let holder = 'owner';
   let running = false, measuring = false, intervals = [], lastEvT = null, gotEvents = false, noEventTimer = null, wakeLock = null, rateHz = 0;
@@ -631,7 +634,9 @@
   const samples = [];          // [i, t, ax, ay, az, gx, gy, gz, ctx]
   const winLog = [];           // window rows for CSV
   let restBlock = [], calMode = false, calStartN = 0;
-  let gyroChk = { sdot: 0, s1: 0, s2: 0, n: 0, f: null }, gyroCorr = null;
+  const GCANDS = [];   // all 12 axis orders and signs tried by gyroCheck
+  for (const p of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) for (const sg of [1, -1]) GCANDS.push({ p, sg });
+  let gyroChk = { sdot: new Float64Array(12), s2: new Float64Array(12), s1: 0, n: 0, f: null }, gyroCorr = null, gyroBest = null;
   // context state
   let grav = null, gravFast = null, ema = null, F = null, stepS = null, tiltBuf = [], lastWalkT = -10, lastSwingT = -10, lastCadence = 0, vehEma = 0, inVehicle = false;
   let ctx = 'none', tickN = 0, tNow = 0;
@@ -650,12 +655,13 @@
       if (intervals.length >= 90) finishMeasure();
       return;
     }
-    const D2R = Math.PI / 180, s = calib.accelSign, gs = calib.gyroSign;
+    const D2R = Math.PI / 180, s = calib.accelSign;
+    const abg = r && r.alpha != null ? [r.alpha * D2R, r.beta * D2R, r.gamma * D2R] : [0, 0, 0];   // raw rotationRate, rad/s
     // channels 6-8: the browser's own linear acceleration, for the context gate as in context.html. Subtracting a smoothed
     // gravity instead lags when the phone turns, which reads as movement for ~10 s after a put-down.
     const la = e.acceleration, hasLin = !!(la && la.x != null);
-    const cur = { t, hasLin, v: [s * ag.x, s * ag.y, s * ag.z, ...(r && r.alpha != null ? [gs * r.beta * D2R, gs * r.gamma * D2R, gs * r.alpha * D2R] : [0, 0, 0]),
-      ...(hasLin ? [la.x, la.y, la.z] : [0, 0, 0])] };
+    const cur = { t, hasLin, v: [s * ag.x, s * ag.y, s * ag.z, ...calib.gmap.map(i => calib.gsign * abg[i]),
+      ...(hasLin ? [la.x, la.y, la.z] : [0, 0, 0]), ...abg] };   // 0-2 accel, 3-5 gyro x y z, 6-8 linear accel, 9-11 raw alpha beta gamma
     if (!prev || t - prev.t > MAX_GAP_S || t <= prev.t) {
       // Safari pauses motion events while the page scrolls: short gaps only drop the window being built; a long one ends the pickup
       if (prev && t - prev.t > GAP_END_S) breakStream('no motion data for ' + Math.round(t - prev.t) + ' s');
@@ -688,7 +694,7 @@
     tNow = t;
     restUpdate(raw);
     const c = [raw[0] * calib.gain, raw[1] * calib.gain, raw[2] * calib.gain, raw[3] - calib.bias[0], raw[4] - calib.bias[1], raw[5] - calib.bias[2]];
-    gyroCheck(c);
+    gyroCheck(c, raw.slice(9, 12));
     ctxSample(c, hasLin ? raw.slice(6, 9) : null);
     if (++tickN % TICK === 0) ctxTick();
     const i = sampleIdx++;
@@ -728,21 +734,32 @@
       if (calib.restS.length % 10 === 0) DB.set('calib', calib);
     }
   }
-  // gyro sign: a world-fixed vector seen from the phone turns as dv/dt = -w x v, so the change of the smoothed gravity reading
-  // should agree with -w x g. A clearly negative agreement means the gyro axes come with the opposite sign.
-  function gyroCheck(c) {
+  // gyro axes: a world-fixed vector seen from the phone turns as dv/dt = -w x v, so the change of the smoothed gravity reading
+  // should agree with -w x g. Every axis order and sign of the raw rotation rate is scored this way; if another one agrees
+  // clearly better than the one in use, the page switches to it (and says so: windows learned with the old axes are wrong).
+  function gyroCheck(c, abg) {
     const ch = gyroChk;
     const f = ch.f ? ch.f.map((x, i) => x + 0.3 * (c[i] - x)) : c.slice(0, 3);
     if (ch.f) {
-      const w = c.slice(3), wn = Math.hypot(...w);
+      const wn = Math.hypot(abg[0], abg[1], abg[2]);
       if (wn > 0.3 && wn < 6) {
         const df = f.map((x, i) => (x - ch.f[i]) * FS);
-        const pr = [-(w[1] * f[2] - w[2] * f[1]), -(w[2] * f[0] - w[0] * f[2]), -(w[0] * f[1] - w[1] * f[0])];
-        ch.sdot += df[0] * pr[0] + df[1] * pr[1] + df[2] * pr[2]; ch.s1 += df[0] ** 2 + df[1] ** 2 + df[2] ** 2; ch.s2 += pr[0] ** 2 + pr[1] ** 2 + pr[2] ** 2; ch.n++;
-        if (ch.n >= 150) {
-          gyroCorr = ch.sdot / Math.sqrt(ch.s1 * ch.s2 + 1e-12);
-          if (gyroCorr < -0.3) { calib.gyroSign *= -1; DB.set('calib', calib); status('Gyro sign flipped (it disagreed with the turning of gravity).'); }
-          if (ch.n >= 3000 || gyroCorr < -0.3) { ch.sdot = 0; ch.s1 = 0; ch.s2 = 0; ch.n = 0; }
+        ch.s1 += df[0] ** 2 + df[1] ** 2 + df[2] ** 2; ch.n++;
+        GCANDS.forEach(({ p, sg }, k) => {
+          const w = [sg * abg[p[0]], sg * abg[p[1]], sg * abg[p[2]]];
+          const pr = [-(w[1] * f[2] - w[2] * f[1]), -(w[2] * f[0] - w[0] * f[2]), -(w[0] * f[1] - w[1] * f[0])];
+          ch.sdot[k] += df[0] * pr[0] + df[1] * pr[1] + df[2] * pr[2]; ch.s2[k] += pr[0] ** 2 + pr[1] ** 2 + pr[2] ** 2;
+        });
+        if (ch.n >= 300 && ch.n % 50 === 0) {
+          const corr = GCANDS.map((_, k) => ch.sdot[k] / Math.sqrt(ch.s1 * ch.s2[k] + 1e-12));
+          const curK = GCANDS.findIndex(({ p, sg }) => sg === calib.gsign && p.every((v, i) => v === calib.gmap[i]));
+          const best = corr.indexOf(Math.max(...corr));
+          gyroCorr = corr[curK]; gyroBest = corr[best];
+          if (best !== curK && corr[best] > 0.5 && corr[best] - corr[curK] > 0.3) {
+            calib.gmap = GCANDS[best].p.slice(); calib.gsign = GCANDS[best].sg; calib.restS = []; DB.set('calib', calib);
+            status('Gyro axes corrected (agreement ' + corr[curK].toFixed(2) + ' → ' + corr[best].toFixed(2) + '). Delete owner data and re-enrol: earlier pickups used the old axes.');
+            ch.sdot.fill(0); ch.s2.fill(0); ch.s1 = 0; ch.n = 0;
+          } else if (ch.n >= 6000) { ch.sdot.fill(0); ch.s2.fill(0); ch.s1 = 0; ch.n = 0; }
         }
       }
     }
@@ -1244,7 +1261,8 @@
     ui.tapStart.hidden = running || !userName;
     ui.diag.textContent = 'Rate ' + (rateHz || '–') + '/s. Rest seconds ' + calib.restS.length + (calib.restS.length < REST_MIN_S ? ' (need ' + REST_MIN_S + ': lay the phone flat; nothing is scored before)' : '') +
       ', accel gain ' + calib.gain.toFixed(4) + ', gyro bias ' + calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (calib.accelSign > 0 ? '+' : '−') +
-      ', gyro sign ' + (calib.gyroSign > 0 ? '+' : '−') + (gyroCorr != null ? ' (agreement ' + gyroCorr.toFixed(2) + ')' : '') + '. Passkey ' + (cred ? 'registered' : 'none') + '.';
+      ', gyro axes x=' + 'αβγ'[calib.gmap[0]] + ' y=' + 'αβγ'[calib.gmap[1]] + ' z=' + 'αβγ'[calib.gmap[2]] + (calib.gsign < 0 ? ' (negated)' : '') +
+      (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.';
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
     ui.dataDiag.textContent = 'Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
@@ -1349,7 +1367,7 @@
       const [c, cr, m, h, codes, wins, nm, sm, swm, gm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel')]);
       swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
-      if (c) calib = { ...calib, ...c };
+      if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
       cred = cr || null; model = m || null; history = h || [];
       if (codes) { ui.ownerCode.value = codes[0]; ui.otherCode.value = codes[1]; }
       for (const w of wins || []) ({ owner, bg, owner_swipe: ownerSw, bg_swipe: bgSw, owner_walk: ownerWalk, bg_walk: bgWalk })[w.kind || 'bg'].push(w);
