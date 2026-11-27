@@ -194,7 +194,7 @@
 
 <script>
 (() => {
-  const VERSION = 13;
+  const VERSION = 14;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1179,7 +1179,7 @@
     if (!cred) return { title: 'Register a passkey', sub: 'Face ID or Touch ID will confirm it is you each time you pick the phone up (Strong unlock).', btn: ['Register passkey', register] };
     if (!bg.length) return { title: 'Load the background file', sub: "Other people's motion to compare you with: pick identity_background_hmog.json in Files.", btn: ['Load background', () => ui.bgFile.click()] };
     if (test) return testStep();
-    if (training) return { title: 'Training on your pickups…', sub: 'A few seconds. You can keep using the phone.' };
+    // training runs in the background and shows in the pill; the card stays on what the person should do now
     if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, use it normally for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
       : { title: heldS >= 30 ? 'Done: put the phone down' : 'They use it normally…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s in hand' };
     if (!occ) return model && enrolledOcc() >= MIN_OCC ? { title: 'Pick the phone up and use it', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
