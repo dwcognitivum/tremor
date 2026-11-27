@@ -194,19 +194,19 @@
 
 <script>
 (() => {
-  const VERSION = 10;
+  const VERSION = 11;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
   // ---------- constants ----------
-  const FS = 50, DT = 1 / FS, WIN = 256, MAX_GAP_S = 0.1;   // 50 Hz grid, 5.12 s windows, a gap > 100 ms breaks the stream
+  const FS = 50, DT = 1 / FS, WIN = 256, HOP = 128, MAX_GAP_S = 0.1;   // 50 Hz grid, 5.12 s windows, a gap > 100 ms breaks the stream
   const G = 9.81, REST_MIN_S = 10, REST_KEEP_S = 600;        // rest calibration as ijepa/imu_calibrate.py
   const ELIGIBLE = new Set(['still', 'flat']);               // contexts the holding expert scores (H-MOG seated holding)
   const ELIGIBLE_FRAC = 0.8;                                  // share of a window's context ticks that must be eligible
   const GAP_END_S = 15;                                       // a pause in motion data longer than this ends the pickup
   const PUTDOWN_S = 3;                                        // on a surface this long ends a pickup
   const CHAIN_RESET_S = 120;                                  // put down longer than this: evidence starts afresh
-  const MIN_OCC = 3, MIN_WIN = 12, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
+  const MIN_OCC = 3, MIN_WIN = 24, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
   const DEFAULT_RHO = 0.7;                                    // holding vs continuity correlation until measured
   const DECIDE = Math.log(10);                                // verdict threshold on summed evidence
   const RHO_GAIT = 0.5;                                       // gait vs the other experts (same hand and phone, different motion)
@@ -422,7 +422,7 @@
   function mathsLib() {
     const C_REG = 0.1, MAX_NEG = 3000, CV_NEG = 1500;          // per-person logistic as in hmog_jepa.authenticate
     const KS = [1, 2, 4, 8, 16, 32, 64];                        // window counts used to fit the calibration
-    const SNAP_WIN = 4;                                         // continuity snapshot: first 4 held windows (~20 s) after a strong unlock
+    const SNAP_WIN = 8;                                         // continuity snapshot: first 8 overlapping windows (~20 s) after a strong unlock
     const MAX_CV_OCC = 12;                                      // most recent pickups used for calibration
     const TOL = 1e-6;                                           // Newton stops when no coefficient moves more than this
 
@@ -697,7 +697,11 @@
     if (!segBuf) { segBuf = { i0: i, ch: [[], [], [], [], [], []] }; ctxBuf = []; }
     for (let k = 0; k < 6; k++) segBuf.ch[k].push(c[k]);
     ctxBuf.push(ctx);
-    if (segBuf.ch[0].length === WIN) { const w = segBuf, cx = ctxBuf; segBuf = null; ctxBuf = null; onWindow(w, cx, t); }
+    if (segBuf.ch[0].length === WIN) {   // 5.12 s windows every 2.56 s (50% overlap): keep the second half as the next window's start
+      const w = { i0: segBuf.i0, ch: segBuf.ch.map(c => c.slice()) }, cx = ctxBuf.slice();
+      segBuf = { i0: segBuf.i0 + HOP, ch: segBuf.ch.map(c => c.slice(HOP)) }; ctxBuf = ctxBuf.slice(HOP);
+      onWindow(w, cx, t);
+    }
   }
 
   // ---------- rest calibration (imu_calibrate.py): 1 s blocks flat (>90% of g on z) and still (|per-axis sd| < 0.15) ----------
@@ -856,7 +860,7 @@
     const f = FEAT.features(w.ch);
     const row = { i0: w.i0, t, wall: Date.now(), occ: occ ? occ.id : '', chain: occ ? occ.chain : '', ctx: major, elig, holder, person: personCode(),
       verified: !!(occ && occ.verified), enrolled: false, hs: null, cs: null, f };
-    if (occ && major !== 'surface') occ.held += WIN / FS;
+    if (occ && major !== 'surface') occ.held += HOP / FS;
     if (occ && elig) {
       occ.person = personCode(); occ.holder = holder; occ.elig++;
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
@@ -1112,7 +1116,7 @@
     if (!test.armed) { test.armed = true; applyRound(); render(); return; }   // the pickup the test was started in does not count
     if (o.elig < 2) { test.note = 'That hold was under 10 s still, so this round is repeated.'; render(); return; }
     const r = test.rounds[test.i], v = o.fused;
-    test.results.push({ round: test.i + 1, who: r.who === 'owner' ? (userName || 'owner') : r.code, owner: r.who === 'owner', held: Math.round(o.elig * WIN / FS),
+    test.results.push({ round: test.i + 1, who: r.who === 'owner' ? (userName || 'owner') : r.code, owner: r.who === 'owner', held: Math.round(o.elig * HOP / FS),
       evidence: v, verdict: v == null ? 'no score' : v >= DECIDE ? 'Hello' : v <= -DECIDE ? 'Impostor' : 'Not sure' });
     test.note = ''; test.i++;
     if (test.i >= test.rounds.length) {
@@ -1122,7 +1126,7 @@
   }
   function testStep() {
     const r = test.rounds[test.i], n = test.rounds.length, name = r.who === 'owner' ? (userName || 'you') : r.code;
-    const head = 'Round ' + (test.i + 1) + ' of ' + n + ': ', heldS = occ ? Math.round(occ.elig * WIN / FS) : 0;
+    const head = 'Round ' + (test.i + 1) + ' of ' + n + ': ', heldS = occ ? Math.round(occ.elig * HOP / FS) : 0;
     if (!test.armed) return { title: 'Put the phone down flat to begin', sub: 'The test starts with the phone on a table.' };
     if (!occ) return { title: head + (r.who === 'owner' ? name + ' picks it up' : 'hand it to ' + name),
       sub: (r.who === 'owner' ? 'No strong unlock. ' : name + ' picks it up, no strong unlock. ') + 'Hold it and use it normally for 30 s (read, scroll; no walking), then put it down.' + (test.note ? ' ' + test.note : '') };
@@ -1143,11 +1147,11 @@
   }
 
   // ---------- next step: one plain instruction for what to do now ----------
-  const HOLD_TARGET = 6;   // still windows asked for per pickup (~30 s)
+  const HOLD_TARGET = 12;  // windows in hand asked for per pickup (~30 s at one window per 2.56 s)
   const SWIPE_TARGET = 5;  // or this many detected swipes
   let nextAction = null;
   function nextStep() {
-    const rd = readyToTrain(), heldS = occ ? Math.round(occ.elig * WIN / FS) : 0;
+    const rd = readyToTrain(), heldS = occ ? Math.round(occ.elig * HOP / FS) : 0;
     if (!running) return { title: 'Tap Start', sub: 'Starts the motion sensors. Keep this page on screen while you use it.' };
     if (measuring) return { title: 'Starting…', sub: 'Measuring the sample rate, two seconds.' };
     if (calib.restS.length < REST_MIN_S) return { title: 'Lay the phone flat on a table', sub: 'Screen up, on a hard surface, and do not touch it. This calibrates the sensors.',
@@ -1163,7 +1167,7 @@
     if (!occ.verified && !model) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are.', btn: ['Strong unlock', strongUnlock] };
     // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
     const sw = swipeModels ? occ.swSeen : 0, gw = bgWalk.length ? occ.gSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET, gw / HOLD_TARGET));
-    const progText = heldS + ' of 30 s in hand' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '') + (gw ? ' · ' + Math.round(gw * WIN / FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
+    const progText = heldS + ' of 30 s in hand' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '') + (gw ? ' · ' + Math.round(gw * HOP / FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
     if (prog >= 1) return { title: 'Done: put the phone down', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it lies flat for 5 s.' +
       (model || !occ.verified ? '' : rd.ok ? ' Then it trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText };
     if (bgWalk.length && (ctx === 'walk_held' || ctx === 'walk_swing')) return { title: ctx === 'walk_swing' ? 'Walking: hold the phone up in front of you' : 'Walking: keep holding it up', sub: 'Walking is learned with the phone held up, as when reading. 30 s of walking completes it.', prog, progText };
