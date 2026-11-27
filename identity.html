@@ -194,7 +194,7 @@
 
 <script>
 (() => {
-  const VERSION = 12;
+  const VERSION = 13;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -883,9 +883,9 @@
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
       if (holder === 'owner' && occ.verified) { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; row.enrolled = true; trimOwner(); }
       if (holder === 'other') { bg.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
-      if (model) { row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrOf(model.calib, occ.sum / occ.n, occ.n); }
+      if (model) { row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); }
       if (occ.verified && !occ.snap && occ.snapWin.length < SNAP_WIN) { occ.snapWin.push(f); if (occ.snapWin.length === SNAP_WIN) buildSnapshot(occ); }
-      else if (occ.snap) { row.cs = score(occ.snap, f); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrOf(model.ccalib, occ.csum / occ.cn, occ.cn) : null; }
+      else if (occ.snap) { row.cs = score(occ.snap, f); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     }
     // gait expert: windows walking with the phone held up (as H-MOG walking), the same 130 features, its own per-person model
@@ -899,7 +899,7 @@
         if (ownerWalk.length > MAX_ENROL) { const cut = ownerWalk[ownerWalk.length - MAX_ENROL].t; ownerWalk = ownerWalk.slice(-MAX_ENROL); DB.deleteWins(r => r.kind === 'owner_walk' && r.t < cut); }
       }
       if (holder === 'other') { bgWalk.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_walk', src: 'this phone', ...rec }]); }
-      if (gaitModel) { const g = score(gaitModel, f); row.gs = g; occ.gsum += g; occ.gn++; occ.gait = gaitModel.calib ? llrOf(gaitModel.calib, occ.gsum / occ.gn, occ.gn) : null; }
+      if (gaitModel) { const g = score(gaitModel, f); row.gs = g; occ.gsum += g; occ.gn++; occ.gait = gaitModel.calib ? llrB(gaitModel.calib, occ.gsum / occ.gn, occ.gn) : null; }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     }
     row.hold = occ ? occ.hold : null; row.cont = occ ? occ.cont : null; row.fused = occ ? occ.fused : null; row.chainLLR = chainLLR();
@@ -908,6 +908,9 @@
     render();
   }
   const cap = v => Math.max(-LLR_CAP, Math.min(LLR_CAP, v));
+  // evidence from k windows may not exceed 1.5 sqrt(k): ~1.5 from one window, the full 6 only after ~16 windows (~40 s).
+  // A calibration fitted on few, perfectly separated pickups is nearly vertical; this keeps one window from deciding.
+  const llrB = (c, s, k) => { const v = llrOf(c, s, k); if (v == null) return null; const b = Math.min(LLR_CAP, 1.5 * Math.sqrt(k)); return Math.max(-b, Math.min(b, v)); };
   // experts overlap (same hand, same phone), so correlated evidence is discounted: holding + continuity by their measured
   // correlation, then swipes by RHO_SWIPE (grip vs swipe evidence correlated 0.55-0.71 in the research)
   function fuse(h, c, s, g) {
@@ -1001,7 +1004,7 @@
       if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); DB.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
     }
     if (holder === 'other') { bgSw.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_swipe', src: 'this phone', ...rec }]); }
-    if (swModel) { occ.swsum += score(swModel, f); occ.swn++; occ.swipe = swModel.calib ? llrOf(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; }
+    if (swModel) { occ.swsum += score(swModel, f); occ.swn++; occ.swipe = swModel.calib ? llrB(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; }
     occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     render();
   }
@@ -1179,9 +1182,9 @@
     if (training) return { title: 'Training on your pickups…', sub: 'A few seconds. You can keep using the phone.' };
     if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, use it normally for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
       : { title: heldS >= 30 ? 'Done: put the phone down' : 'They use it normally…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s in hand' };
-    if (!occ) return model ? { title: 'Pick the phone up and use it', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
+    if (!occ) return model && enrolledOcc() >= MIN_OCC ? { title: 'Pick the phone up and use it', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
       : { title: 'Pick the phone up', sub: 'Then tap Strong unlock. Confirmed pickups so far: ' + groupOcc(owner).length + ' of ' + MIN_OCC + '.' };
-    if (!occ.verified && !model) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are.', btn: ['Strong unlock', strongUnlock] };
+    if (!occ.verified && (!model || enrolledOcc() < MIN_OCC)) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are. Confirmed so far: ' + enrolledOcc() + ' of ' + MIN_OCC + '.', btn: ['Strong unlock', strongUnlock] };
     // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
     const sw = swipeModels ? occ.swSeen : 0, gw = bgWalk.length ? occ.gSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET, gw / HOLD_TARGET));
     const progText = heldS + ' of 30 s in hand' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '') + (gw ? ' · ' + Math.round(gw * HOP / FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
@@ -1203,7 +1206,11 @@
     return '<div class="bar"><i style="background:' + col + ';left:' + (x >= 0 ? 50 : 50 + x) + '%;width:' + Math.abs(x) + '%"></i></div>';
   }
   function expertCard(name, v, sub, off) { return '<div class="expert' + (off ? ' off' : '') + '"><div class="top">' + name + '<span>' + fmt(v) + '</span></div><small>' + sub + '</small>' + bar(v) + '</div>'; }
+  const enrolledOcc = () => groupOcc(owner).length;
   function render() {
+    if (model && enrolledOcc() < MIN_OCC) { model = null; DB.set('model', null); }   // a model needs its confirmed pickups
+    if (swModel && groupOcc(ownerSw).length < MIN_OCC) { swModel = null; DB.set('swModel', null); }
+    if (gaitModel && groupOcc(ownerWalk).length < MIN_OCC) { gaitModel = null; DB.set('gaitModel', null); }
     const walking = ctx === 'walk_held' || ctx === 'walk_swing';
     // verdict: the CURRENT pickup's own evidence decides; a put-down and pickup could be anyone, so earlier pickups are
     // added only when they point the same way as this one (they can strengthen a verdict, never create one)
@@ -1230,7 +1237,7 @@
     ui.nextBtn.hidden = !ns.btn; if (ns.btn) { ui.nextBtn.textContent = ns.btn[0]; nextAction = ns.btn[1]; }
     const nOcc = groupOcc(owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
     ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
-      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (model && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : '')) +
+      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (!model ? '' : model.nOcc >= 8 && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : ' · est. error after 8 pickups')) +
       (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '') +
       (bgWalk.length ? ck(!!gaitModel, gaitModel ? 'Walking' : 'Walking ' + Math.min(ownerWalk.length, MIN_WIN) + ' of ' + MIN_WIN) : '');
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
