@@ -62,6 +62,30 @@
   .next span { font-size: 14px; color: var(--muted); }
   .prog { height: 10px; background: var(--grid); border-radius: 5px; overflow: hidden; }
   .prog i { display: block; height: 100%; width: 0; background: var(--good); transition: width 0.3s; }
+  .moe { background: var(--panel); border: 1.5px solid var(--rule); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .moe-top, .moe-bottom { display: flex; align-items: center; gap: 6px; }
+  .moe .arrow { color: var(--ink-3); font-size: 12px; }
+  .moe .route { font-size: 12px; color: var(--muted); }
+  .node { border: 1.5px solid var(--rule); border-radius: 6px; padding: 6px 8px; display: flex; flex-direction: column; gap: 1px; min-width: 0; background: #fff; transition: opacity 0.3s, border-color 0.3s; }
+  .node b { font-size: 13px; font-weight: 600; }
+  .node span { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .node.sensor, .node.gate { flex: 1; } .node.fusion, .node.verdict { flex: 1; }
+  .node.sensor { flex-direction: row; align-items: center; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--rule); flex: none; }
+  .moe.live .dot { background: var(--good); animation: beat 0.9s ease-in-out infinite; }
+  @keyframes beat { 50% { transform: scale(1.5); opacity: 0.5; } }
+  .experts4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .node.ex .v { font-size: 15px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .node.off { opacity: 0.35; }
+  .node.learn { border-style: dashed; }
+  .node.on { border-color: var(--ink-2); }
+  .node.fire.pos { animation: firepos 0.9s ease-out; } .node.fire.neg { animation: fireneg 0.9s ease-out; }
+  @keyframes firepos { 0% { background: #BFE3CD; border-color: var(--good); } 100% { background: #fff; } }
+  @keyframes fireneg { 0% { background: #F3C9BF; border-color: var(--mark); } 100% { background: #fff; } }
+  .mini { position: relative; height: 5px; background: var(--grid); border-radius: 3px; margin-top: 3px; }
+  .mini::after { content: ""; position: absolute; left: 50%; top: -1px; bottom: -1px; width: 1px; background: var(--rule); }
+  .mini i { position: absolute; top: 0; bottom: 0; border-radius: 3px; }
+  .node.verdict b { font-size: 14px; }
   .checks { display: flex; flex-wrap: wrap; gap: 6px; }
   .chk { font-size: 13px; padding: 4px 9px; border-radius: 999px; border: 1.5px solid var(--rule); color: var(--muted); }
   .chk.ok { border-color: var(--good); color: var(--good); }
@@ -124,6 +148,26 @@
   <h2>Test results</h2>
   <div class="tablewrap"><table><thead><tr><th>round</th><th>who</th><th>held s</th><th>verdict</th><th>evidence</th></tr></thead><tbody id="testBody"></tbody></table></div>
   <div class="row"><button class="secondary" id="testCsvBtn">Save results</button></div>
+</section>
+
+<section class="moe" id="moe" aria-label="Mixture of experts, live">
+  <div class="moe-top">
+    <div class="node sensor" id="moeSensor"><i class="dot"></i><b>Sensors</b><span id="moeRate"></span></div>
+    <span class="arrow">▶</span>
+    <div class="node gate" id="moeGate"><b>Gate</b><span id="moeCtx"></span></div>
+  </div>
+  <span class="route" id="moeRoute"></span>
+  <div class="experts4">
+    <div class="node ex" id="exHold"><b>Holding</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
+    <div class="node ex" id="exCont"><b>Continuity</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
+    <div class="node ex" id="exSwipe"><b>Swipes</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
+    <div class="node ex" id="exWalk"><b>Walking</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
+  </div>
+  <div class="moe-bottom"><span class="arrow">▼</span>
+    <div class="node fusion" id="moeFusion"><b>Fusion</b><span id="moeFused"></span></div>
+    <span class="arrow">▶</span>
+    <div class="node verdict" id="moeVerdict"><b id="moeVerdictT"></b></div>
+  </div>
 </section>
 
 <div class="checks" id="checks"></div>
@@ -194,7 +238,7 @@
 
 <script>
 (() => {
-  const VERSION = 14;
+  const VERSION = 15;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -883,9 +927,9 @@
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
       if (holder === 'owner' && occ.verified) { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; row.enrolled = true; trimOwner(); }
       if (holder === 'other') { bg.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
-      if (model) { row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); }
+      if (model) { row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); fire('exHold', occ.hold); }
       if (occ.verified && !occ.snap && occ.snapWin.length < SNAP_WIN) { occ.snapWin.push(f); if (occ.snapWin.length === SNAP_WIN) buildSnapshot(occ); }
-      else if (occ.snap) { row.cs = score(occ.snap, f); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; }
+      else if (occ.snap) { row.cs = score(occ.snap, f); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     }
     // gait expert: windows walking with the phone held up (as H-MOG walking), the same 130 features, its own per-person model
@@ -899,7 +943,7 @@
         if (ownerWalk.length > MAX_ENROL) { const cut = ownerWalk[ownerWalk.length - MAX_ENROL].t; ownerWalk = ownerWalk.slice(-MAX_ENROL); DB.deleteWins(r => r.kind === 'owner_walk' && r.t < cut); }
       }
       if (holder === 'other') { bgWalk.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_walk', src: 'this phone', ...rec }]); }
-      if (gaitModel) { const g = score(gaitModel, f); row.gs = g; occ.gsum += g; occ.gn++; occ.gait = gaitModel.calib ? llrB(gaitModel.calib, occ.gsum / occ.gn, occ.gn) : null; }
+      if (gaitModel) { const g = score(gaitModel, f); row.gs = g; occ.gsum += g; occ.gn++; occ.gait = gaitModel.calib ? llrB(gaitModel.calib, occ.gsum / occ.gn, occ.gn) : null; fire('exWalk', occ.gait); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     }
     row.hold = occ ? occ.hold : null; row.cont = occ ? occ.cont : null; row.fused = occ ? occ.fused : null; row.chainLLR = chainLLR();
@@ -997,6 +1041,7 @@
   }
   function onSwipe(o, f) {
     if (!occ) return;
+    fire('exSwipe', null);
     occ.swSeen++;
     const rec = { person: personCode(), occ: occ.id, t: Date.now(), f };
     if (holder === 'owner' && occ.verified) {
@@ -1004,7 +1049,7 @@
       if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); DB.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
     }
     if (holder === 'other') { bgSw.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_swipe', src: 'this phone', ...rec }]); }
-    if (swModel) { occ.swsum += score(swModel, f); occ.swn++; occ.swipe = swModel.calib ? llrB(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; }
+    if (swModel) { occ.swsum += score(swModel, f); occ.swn++; occ.swipe = swModel.calib ? llrB(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; fire('exSwipe', occ.swipe); }
     occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     render();
   }
@@ -1206,6 +1251,45 @@
     return '<div class="bar"><i style="background:' + col + ';left:' + (x >= 0 ? 50 : 50 + x) + '%;width:' + Math.abs(x) + '%"></i></div>';
   }
   function expertCard(name, v, sub, off) { return '<div class="expert' + (off ? ' off' : '') + '"><div class="top">' + name + '<span>' + fmt(v) + '</span></div><small>' + sub + '</small>' + bar(v) + '</div>'; }
+  // ---------- live mixture-of-experts panel: gate, experts (off / learning / on / firing), fusion, verdict ----------
+  function fire(id, v) {   // flash an expert when it produces evidence: green or red by its sign
+    const el = document.getElementById(id); if (!el) return;
+    el.classList.remove('fire', 'pos', 'neg'); void el.offsetWidth;
+    el.classList.add('fire', v == null || v >= 0 ? 'pos' : 'neg');
+  }
+  function miniBar(el, v) {
+    const i = el.querySelector('.mini i');
+    if (v == null) { i.style.width = '0'; return; }
+    const x = Math.max(-6, Math.min(6, v)) / 12 * 100;
+    i.style.background = v >= 0 ? 'var(--good)' : 'var(--mark)'; i.style.left = (x >= 0 ? 50 : 50 + x) + '%'; i.style.width = Math.abs(x) + '%';
+  }
+  function renderMoE(verdictLLR) {
+    const box = document.getElementById('moe'); if (!box) return;
+    box.classList.toggle('live', running && !measuring);
+    document.getElementById('moeRate').textContent = running ? (measuring ? 'starting' : rateHz + '/s') : 'off';
+    const walking = ctx === 'walk_held' || ctx === 'walk_swing', inHand = !!occ && !walking && ctx !== 'surface' && ctx !== 'none';
+    document.getElementById('moeCtx').textContent = running ? (CTX_NAME[ctx] || '–') : '–';
+    const routes = !running || !occ ? [] : walking ? (ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(occ.snap ? ['continuity'] : []), ...(swipeModels ? ['swipes'] : [])] : [];
+    document.getElementById('moeRoute').textContent = running ? 'routes to: ' + (routes.length ? routes.join(' · ') : 'none (' + (!occ ? 'not in hand' : walking ? 'arm swinging' : 'moving') + ')') : '';
+    const ex = [
+      ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? 'learning ' + Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC : occ && occ.n ? occ.n + ' windows' : 'ready'],
+      ['exCont', !!(occ && occ.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, occ && occ.verified ? (occ.snap ? (occ.cn ? occ.cn + ' windows' : 'snapshot') : 'snapshot ' + occ.snapWin.length + '/' + SNAP_WIN) : 'after unlock'],
+      ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? 'learning ' + Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching'],
+      ['exWalk', !!gaitModel, routes.includes('walking'), occ ? occ.gait : null, !bgWalk.length ? 'no background' : !gaitModel ? 'learning ' + Math.min(ownerWalk.length, MIN_WIN) + '/' + MIN_WIN : occ && occ.gSeen ? occ.gSeen + ' windows' : 'ready'],
+    ];
+    for (const [id, trained, routed, v, sub] of ex) {
+      const el = document.getElementById(id);
+      el.classList.toggle('off', !routed); el.classList.toggle('learn', routed && !trained); el.classList.toggle('on', routed && trained);
+      el.querySelector('.v').textContent = v == null ? '·' : fmt(v);
+      el.querySelector('.s').textContent = routed ? sub : 'gated off';
+      miniBar(el, v);
+    }
+    document.getElementById('moeFused').textContent = occ && occ.fused != null ? fmt(occ.fused) + ' this pickup' : 'no evidence yet';
+    const t = verdictLLR == null ? (model ? 'Not sure yet' : 'Learning') : verdictLLR >= DECIDE ? 'Hello' : verdictLLR <= -DECIDE ? 'Impostor' : 'Not sure';
+    const vt = document.getElementById('moeVerdictT'); vt.textContent = t;
+    vt.style.color = t === 'Hello' ? 'var(--good)' : t === 'Impostor' ? 'var(--mark)' : 'var(--ink)';
+  }
+
   const enrolledOcc = () => groupOcc(owner).length;
   function render() {
     if (model && enrolledOcc() < MIN_OCC) { model = null; DB.set('model', null); }   // a model needs its confirmed pickups
@@ -1230,6 +1314,7 @@
     ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.')
       : ch == null ? (occ ? 'Judging whoever holds it now: needs about 5 s in hand.' : '')
       : 'This pickup ' + fmt(cur) + (ch !== cur ? ', with earlier pickups ' + fmt(ch) : '') + ': ' + odds(ch) + '.';
+    renderMoE(ch);
     const ns = nextStep();
     ui.nextTitle.textContent = ns.title;
     ui.nextSub.textContent = (ns.progText ? ns.progText + '. ' : '') + (ns.sub || '');
