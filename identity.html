@@ -86,6 +86,16 @@
   .mini::after { content: ""; position: absolute; left: 50%; top: -1px; bottom: -1px; width: 1px; background: var(--rule); }
   .mini i { position: absolute; top: 0; bottom: 0; border-radius: 3px; }
   .node.verdict b { font-size: 14px; }
+  .reader { position: fixed; inset: 0; z-index: 10; background: var(--paper); display: flex; flex-direction: column; touch-action: none; }
+  .rd-bar { display: flex; align-items: center; gap: 8px; padding: calc(env(safe-area-inset-top) + 8px) 12px 8px; background: var(--panel); border-bottom: 1.5px solid var(--rule); font-size: 13px; color: var(--muted); }
+  .rd-bar span { flex: 1; font-variant-numeric: tabular-nums; }
+  .rd-bar button { font-size: 13px; padding: 6px 10px; border: 1.5px solid var(--rule); border-radius: 6px; background: #fff; color: var(--ink); }
+  .rd-view { flex: 1; overflow: hidden; position: relative; touch-action: none; }
+  .rd-track { display: flex; height: 100%; transition: transform 0.3s ease; }
+  .rd-page { flex: 0 0 100%; padding: 18px 20px 40vh; font-size: 18px; line-height: 1.6; will-change: transform; }
+  .rd-page h3 { font-size: 24px; margin-bottom: 12px; }
+  .rd-page p { margin-bottom: 14px; }
+  .rd-end { color: var(--muted); font-size: 14px; }
   .checks { display: flex; flex-wrap: wrap; gap: 6px; }
   .chk { font-size: 13px; padding: 4px 9px; border-radius: 999px; border: 1.5px solid var(--rule); color: var(--muted); }
   .chk.ok { border-color: var(--good); color: var(--good); }
@@ -113,6 +123,11 @@
 </head>
 <body>
 <button class="tapstart" id="tapStart" hidden><b>Tap to start</b><span>Turns on the motion sensors</span></button>
+
+<div class="reader" id="reader" hidden>
+  <div class="rd-bar"><span id="rdStat"></span><button id="rdUnlock" hidden>Strong unlock</button><button id="rdClose" aria-label="Close reading mode">✕</button></div>
+  <div class="rd-view" id="rdView"><div class="rd-track" id="rdTrack"><section class="rd-page" data-page="0"><h3>Sensing motion</h3><p>A phone knows how it moves from two small sensors. The accelerometer measures the push it feels along three directions; when the phone lies still, that push is simply gravity, so the accelerometer also tells which way is down. The gyroscope measures how fast the phone turns about the same three directions.</p><p>Read many times a second, these two streams describe every tilt, turn and tremble. A web page sees them at about sixty readings a second, which is enough to follow the hand that holds the phone but not every tap of a fingertip.</p><p>Before the readings mean anything they have to be cleaned. Every sensor is slightly off: the accelerometer may read a little more or less than true gravity, and the gyroscope may report a slow turn when there is none. A phone lying flat and still is the best moment to measure both errors and take them away.</p><p>The next step is context. The same motion means different things on a table, in a hand or in a pocket, while sitting or while walking. A gate looks at how much the phone moves, how it is tilted and whether there is a stepping rhythm, and sends each moment to the part of the system that understands that kind of motion.</p><p>Those parts are the experts. Each one knows a single kind of evidence and is trained on it alone, which keeps every expert small enough to learn on the phone itself, from a few minutes of its owner's use.</p><p class="rd-end">Swipe left for the next chapter.</p></section><section class="rd-page" data-page="1"><h3>What a hand reveals</h3><p>Holding a phone still is never perfectly still. Muscles hold the weight in small, constant corrections, and every hand does this in its own rhythm. Most of that physiological tremor sits between about four and twelve cycles a second, too small to see but easy for a gyroscope to measure.</p><p>The way a phone is held adds more: the angle of the screen, how far it leans to one side, how the small movements of the wrist couple with the small turns of the phone. None of these alone names a person, but together they form a pattern that stays fairly steady from one day to the next.</p><p>Scrolling and swiping add a different kind of evidence. A thumb sweeping across the glass rocks the phone in the hand, and the size, timing and direction of that rocking differ between people. A detector finds these moments in the motion, and a second network describes each one in a compact way.</p><p>No single moment is decisive. One five-second window of holding is right only about nine times in ten, so the evidence is gathered over a pickup, window by window, until it is strong enough to say who is holding the phone.</p><p>Because the experts overlap, they are not simply added. Holding and swiping come from the same hand on the same phone, so part of what one says the other has already said, and the combined evidence is discounted for that overlap.</p><p class="rd-end">Swipe left for the next chapter.</p></section><section class="rd-page" data-page="2"><h3>Walking</h3><p>Walking with a phone held up is one of the most personal motions a phone can sense. Every stride carries a rhythm, an impact and a sway that come from the length of the legs, the way the feet meet the ground and how the arm steadies the phone.</p><p>A walking expert listens to this only while the gate detects a steady stepping rhythm with the phone held in front. A swinging arm is a different motion altogether and is left out.</p><p>Walking is reported separately from still use on purpose. A system that only worked while its owner walked would rarely be useful, so the main work is done by the experts that understand still holding and everyday gestures.</p><p>Over days, all of these experts improve in the same way: from separate occasions, not from long sessions. Ten short pickups spread over a week teach more than an hour in one sitting, because they show how the same person varies.</p><p>And they improve fastest when they also see other people holding the same phone. Only then can they learn what belongs to the person rather than to the device.</p><p class="rd-end">Swipe right to go back.</p></section></div></div>
+</div>
 
 <div class="signin" id="signin" hidden>
   <div class="card">
@@ -142,6 +157,7 @@
   <button class="primary" id="startBtn">Start</button>
   <button class="secondary" id="unlockBtn" disabled>Strong unlock</button>
   <button class="secondary" id="testBtn" disabled>Run a test</button>
+  <button class="secondary" id="readBtn">Read</button>
 </div>
 
 <section class="results" id="testRes" hidden>
@@ -238,7 +254,7 @@
 
 <script>
 (() => {
-  const VERSION = 18;
+  const VERSION = 19;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1275,6 +1291,52 @@
     return '<div class="bar"><i style="background:' + col + ';left:' + (x >= 0 ? 50 : 50 + x) + '%;width:' + Math.abs(x) + '%"></i></div>';
   }
   function expertCard(name, v, sub, off) { return '<div class="expert' + (off ? ' off' : '') + '"><div class="top">' + name + '<span>' + fmt(v) + '</span></div><small>' + sub + '</small>' + bar(v) + '</div>'; }
+  // ---------- reading mode: the page moves the text itself (no native scrolling), so Safari keeps delivering motion data
+  // while the person scrolls and swipes; touches only move the text and are never used as identity input ----------
+  const rd = { open: false, page: 0, y: [0, 0, 0], v: 0, anim: null, touch: null };
+  function rdPageEl(i) { return document.querySelector('.rd-page[data-page="' + i + '"]'); }
+  function rdMax(i) { const el = rdPageEl(i), view = document.getElementById('rdView'); return Math.max(0, el.scrollHeight - view.clientHeight); }
+  function rdApply(i) { rdPageEl(i).style.transform = 'translate3d(0,' + (-rd.y[i]) + 'px,0)'; }
+  function rdGo(page) { rd.page = Math.max(0, Math.min(2, page)); document.getElementById('rdTrack').style.transform = 'translate3d(' + (-100 * rd.page) + '%,0,0)'; }
+  function readerSetup() {
+    const reader = document.getElementById('reader'), view = document.getElementById('rdView'), track = document.getElementById('rdTrack');
+    document.getElementById('readBtn').addEventListener('click', () => { if (!running) start(); rd.open = true; reader.hidden = false; document.body.style.overflow = 'hidden'; rdGo(rd.page); render(); });
+    document.getElementById('rdClose').addEventListener('click', () => { rd.open = false; reader.hidden = true; document.body.style.overflow = ''; render(); });
+    document.getElementById('rdUnlock').addEventListener('click', strongUnlock);
+    view.addEventListener('touchstart', e => {
+      const t = e.touches[0]; cancelAnimationFrame(rd.anim);
+      rd.touch = { x0: t.clientX, y0: t.clientY, yStart: rd.y[rd.page], axis: null, lastY: t.clientY, lastT: performance.now() }; rd.v = 0;
+      track.style.transition = 'none';
+    }, { passive: false });
+    view.addEventListener('touchmove', e => {
+      e.preventDefault(); const t = e.touches[0], T = rd.touch; if (!T) return;
+      const dx = t.clientX - T.x0, dy = t.clientY - T.y0;
+      if (!T.axis && Math.hypot(dx, dy) > 8) T.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+      if (T.axis === 'y') {
+        const now = performance.now(); rd.v = (T.lastY - t.clientY) / Math.max(1, now - T.lastT) * 16; T.lastY = t.clientY; T.lastT = now;
+        rd.y[rd.page] = Math.max(0, Math.min(rdMax(rd.page), T.yStart - dy)); rdApply(rd.page);
+      } else if (T.axis === 'x') track.style.transform = 'translate3d(calc(' + (-100 * rd.page) + '% + ' + dx + 'px),0,0)';
+    }, { passive: false });
+    view.addEventListener('touchend', e => {
+      const T = rd.touch; rd.touch = null; track.style.transition = '';
+      if (!T) return;
+      if (T.axis === 'x') { const dx = (e.changedTouches[0] || {}).clientX - T.x0; rdGo(rd.page + (dx < -60 ? 1 : dx > 60 ? -1 : 0)); return; }
+      const step = () => {   // momentum: the flick keeps scrolling and slows down
+        if (Math.abs(rd.v) < 0.3) return;
+        rd.y[rd.page] = Math.max(0, Math.min(rdMax(rd.page), rd.y[rd.page] + rd.v)); rd.v *= 0.95; rdApply(rd.page);
+        rd.anim = requestAnimationFrame(step);
+      };
+      if (T.axis === 'y') rd.anim = requestAnimationFrame(step);
+    });
+  }
+  function renderReader(verdict) {
+    if (!rd.open) return;
+    const t = !running ? 'Stopped: close and tap Start' : !occ ? 'Pick the phone up' :
+      Math.round(occ.elig * HOP / FS) + ' s in hand · ' + occ.swSeen + ' swipe' + (occ.swSeen === 1 ? '' : 's') + ' · ' + verdict.replace(/,.*$/, '');
+    document.getElementById('rdStat').textContent = t;
+    document.getElementById('rdUnlock').hidden = !(running && occ && !occ.verified && holder === 'owner');
+  }
+
   // ---------- live mixture-of-experts panel: gate, experts (off / learning / on / firing), fusion, verdict ----------
   function fire(id, v) {   // flash an expert when it produces evidence: green or red by its sign
     const el = document.getElementById(id); if (!el) return;
@@ -1343,6 +1405,7 @@
       : ch == null ? (occ ? 'Judging whoever holds it now: needs about 5 s in hand.' + timing : '')
       : 'This pickup ' + fmt(cur) + (ch !== cur ? ', with earlier pickups ' + fmt(ch) : '') + ': ' + odds(ch) + '.' + timing;
     renderMoE(ch);
+    renderReader(title);
     const ns = nextStep();
     ui.nextTitle.textContent = ns.title;
     ui.nextSub.textContent = (ns.progText ? ns.progText + '. ' : '') + (ns.sub || '');
@@ -1452,6 +1515,7 @@
   ui.hand.addEventListener('click', () => { breakStream('handed over'); render(); });
   ui.testBtn.addEventListener('click', () => test ? stopTest('Test stopped.') : startTest());
   ui.testCsv.addEventListener('click', saveTest);
+  readerSetup();
   ui.tapStart.addEventListener('click', () => { if (!running) start(); });
   ui.hOwner.addEventListener('click', () => { if (holder !== 'owner') { holder = 'owner'; breakStream('holder changed'); } render(); });
   ui.hOther.addEventListener('click', () => { if (holder !== 'other') { holder = 'other'; breakStream('holder changed'); } render(); });
