@@ -257,7 +257,7 @@
 
 <script>
 (() => {
-  const VERSION = 21;
+  const VERSION = 22;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1100,6 +1100,11 @@
       if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); DB.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
     }
     if (holder === 'other') { bgSw.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_swipe', src: 'this phone', ...rec }]); }
+    if (swModel) {   // which feature drives the score: its index, its term w*z, its value and the model's mean and spread for it
+      let top = 0, tc = 0, fmax = 0;
+      for (let j = 0; j < f.length; j++) { const c = swModel.w[j] * (f[j] - swModel.mu[j]) / swModel.sd[j]; if (Math.abs(c) > Math.abs(tc)) { tc = c; top = j; } fmax = Math.max(fmax, Math.abs(f[j])); }
+      Object.assign(logRow, { top, tc, ftop: f[top], mutop: swModel.mu[top], sdtop: swModel.sd[top], wtop: swModel.w[top], fmax, b: swModel.b });
+    }
     if (swModel) { logRow.score = score(swModel, f); occ.swsum += logRow.score; occ.swn++; occ.swipe = swModel.calib ? llrB(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; logRow.llr = occ.swipe; fire('exSwipe', occ.swipe); }
     occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
     render();
@@ -1497,8 +1502,8 @@
   }
 
   function saveSwipes() {   // one row per detected swipe or scroll: time, context, reading mode, detector peak, length, model score
-    download('identity_v' + VERSION + '_swipes_' + stamp() + '.csv', ['wall_ms,onset_i100,occasion,context,reading,det_peak,dur_ms,holder,swipe_score,swipe_llr',
-      ...swipeLog.map(r => [r.wall, r.o, r.occ, r.ctx, r.reading, r.pmax.toFixed(4), r.dur, r.holder, num(r.score), num(r.llr)].join(','))]);
+    download('identity_v' + VERSION + '_swipes_' + stamp() + '.csv', ['wall_ms,onset_i100,occasion,context,reading,det_peak,dur_ms,holder,swipe_score,swipe_llr,top_feature,top_term,top_value,top_mean,top_sd,top_weight,max_abs_feature,bias',
+      ...swipeLog.map(r => [r.wall, r.o, r.occ, r.ctx, r.reading, r.pmax.toFixed(4), r.dur, r.holder, num(r.score), num(r.llr), r.top ?? '', ...[r.tc, r.ftop, r.mutop, r.sdtop, r.wtop, r.fmax, r.b].map(v => v == null ? '' : v.toPrecision(6))].join(','))]);
   }
 
   // ---------- controls ----------
