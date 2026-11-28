@@ -258,7 +258,7 @@
 
 <script>
 (() => {
-  const VERSION = 32;
+  const VERSION = 33;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -688,10 +688,28 @@
         trainMs: Date.now() - t0, fits, itersPerFit: fits ? iters / fits : 0, warm: !!warm };
     }
     function trainSnapshot(pos, neg) { return trainPerson(pos, neg, null); }
-    return { rng, sample, score, llrOf, groupOcc, trainAll, trainSnapshot, trainPerson, SNAP_WIN, MAX_NEG };
+    return { rng, sample, score, llrOf, groupOcc, trainAll, trainSnapshot, trainPerson, spread, PER_OCC, SNAP_WIN, MAX_NEG };
   }
   const M = mathsLib();
   const { rng, sample, score, llrOf, groupOcc, SNAP_WIN } = M;
+  // familiarity (logged only, v33): a window's distance to the nearest enrolled window, in the holding model's standardised
+  // features, against how far the owner's own pickups lie from his other pickups (95th percentile of those distances). For
+  // deciding on a guard: did the pinch and other unusual holds lie further out than the owner's normal ones?
+  let famCache = null;
+  function famRef() {
+    if (!model || !owner.length) return null;
+    if (famCache && famCache.model === model && famCache.n === owner.length) return famCache;
+    const z = x => { const o = new Float64Array(x.length); for (let j = 0; j < x.length; j++) o[j] = (x[j] - model.mu[j]) / model.sd[j]; return o; };
+    const ref = M.spread(owner, M.PER_OCC).map(r => ({ occ: r.occ, z: z(r.f) }));
+    const d2 = (a, b) => { let s = 0; for (let j = 0; j < a.length; j++) s += (a[j] - b[j]) ** 2; return s; };
+    const loo = ref.map(r => { let m = Infinity; for (const q of ref) if (q.occ !== r.occ) m = Math.min(m, d2(r.z, q.z)); return Math.sqrt(m); }).filter(Number.isFinite).sort((a, b) => a - b);
+    famCache = { model, n: owner.length, ref, z, d2, thr: loo.length ? loo[Math.floor(0.95 * (loo.length - 1))] : null };
+    return famCache;
+  }
+  function famDist(f) {
+    const R = famRef(); if (!R) return null;
+    const zf = R.z(f); let m = Infinity; for (const q of R.ref) m = Math.min(m, R.d2(zf, q.z)); return { d: Math.sqrt(m), thr: R.thr };
+  }
 
   // training jobs go to a Web Worker built from mathsLib's own source; the main thread is the fallback
   const WORKER_SRC = 'const M = (' + mathsLib.toString() + ')();\n' +
@@ -1054,7 +1072,7 @@
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
       if (holder === 'owner' && occ.verified) { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; row.enrolled = true; trimOwner(); }
       if (holder === 'other') { bg.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
-      if (model) { row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); fire('exHold', occ.hold); }
+      if (model) { const fd = famDist(f); if (fd) { row.fam = fd.d; row.famThr = fd.thr; } row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); fire('exHold', occ.hold); }
       if (occ.verified && !occ.snap && occ.snapWin.length < SNAP_WIN) { occ.snapWin.push(f); if (occ.snapWin.length === SNAP_WIN) buildSnapshot(occ); }
       else if (occ.snap) { row.cs = score(occ.snap, f); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
@@ -1619,9 +1637,9 @@
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   function saveWindows() {
     const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'verified', 'enrolled',
-      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
+      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
     download('identity_v' + VERSION + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
-      r.holder, r.person, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
+      r.holder, r.person, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
   // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
