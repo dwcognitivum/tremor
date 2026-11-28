@@ -257,7 +257,7 @@
 
 <script>
 (() => {
-  const VERSION = 27;
+  const VERSION = 28;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -605,7 +605,11 @@
     }
     function groupOcc(rows) { const m = new Map(); for (const r of rows) { if (!m.has(r.occ)) m.set(r.occ, { person: r.person, occ: r.occ, t: r.t, f: [] }); m.get(r.occ).f.push(r.f); } return [...m.values()]; }
 
-    // full training: the final model plus calibration by leaving one pickup out (impostors: background people not in training)
+    // full training: the final model plus calibration by leaving one DAY out once there are two days (impostors: background
+    // people not in training). Leaving out only the pickup kept the rest of its day in training, so the self-test was easy
+    // and the calibration overconfident: the red-team harness (ijepa redteam_*) had owners called Impostor in 69% of their
+    // pickups on other days with 12 enrolment pickups. One day only: leave one pickup out, and no Impostor verdict (render).
+    const dayOf = t => Math.floor(t / 864e5);
     function trainAll(owner, bg, prev, progress, opts) {
       opts = opts || {};
       const cvNeg = opts.cvNeg || CV_NEG, maxNeg = opts.maxNeg || MAX_NEG, cont = opts.cont !== false;
@@ -618,11 +622,11 @@
       const bgOcc = [groupOcc(bg.filter(x => half[0].has(x.person))), groupOcc(bg.filter(x => half[1].has(x.person)))];
       const negOf = h => sample(bg.filter(x => half[h].has(x.person)).map(x => x.f), cvNeg, r);
       const prefixes = (scores, add) => { let s = 0; for (let k = 1; k <= scores.length; k++) { s += scores[k - 1]; if (KS.includes(k) || k === scores.length) add(s / k, k); } };
-      const hRows = [], cRows = [], pairs = [];
+      const hRows = [], cRows = [], pairs = [], nDays = new Set(owner.map(x => dayOf(x.t))).size, byDay = nDays >= 2;
       for (let j = 0; j < occs.length; j++) {
         progress('calibration ' + (j + 1) + ' of ' + occs.length);
         const h = j % 2, imp = sample(bgOcc[1 - h], 40, r);   // negatives from one half of the background, impostors from the other
-        const pos = owner.filter(x => x.occ !== occs[j].occ).map(x => x.f), neg = negOf(h);
+        const dj = dayOf(occs[j].t), pos = owner.filter(x => byDay ? dayOf(x.t) !== dj : x.occ !== occs[j].occ).map(x => x.f), neg = negOf(h);
         const m = fit(pos, neg, warm);
         const gen = occs[j].f.map(x => score(m, x));
         prefixes(gen, (s, k) => hRows.push({ s, k, y: 1 }));
@@ -646,7 +650,7 @@
       progress('final model');
       const fm = fit(owner.map(x => x.f), sample(bg.map(x => x.f), maxNeg, r), warm);
       return { mu: fm.mu, sd: fm.sd, w: fm.w, b: fm.b, calib: hc, ccalib: cc, rho, eer1: at(1), eer4: at(4),
-        nOcc: groupOcc(owner).length, nWin: owner.length, nBg: people.length, trainedAt: Date.now(),
+        nOcc: groupOcc(owner).length, nWin: owner.length, nBg: people.length, nDays, cvBy: byDay ? 'day' : 'pickup', trainedAt: Date.now(),
         trainMs: Date.now() - t0, fits, itersPerFit: fits ? iters / fits : 0, warm: !!warm };
     }
     function trainSnapshot(pos, neg) { return trainPerson(pos, neg, null); }
@@ -1469,7 +1473,8 @@
     // added only when they point the same way as this one (they can strengthen a verdict, never create one)
     const cur = occ && (occ.n || occ.cn || occ.swn || occ.gn) && occ.fused != null ? occ.fused : null;
     const prior = chain && occ && occ.chain === chain.id ? occ.carry || 0 : 0;
-    const ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
+    let ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
+    if (ch != null && !(model && model.nDays >= 2)) ch = Math.max(ch, -DECIDE + 0.01);   // one day of enrolment: no Impostor verdict
     lastVerdict = { ch, cur, prior };
     // time to identify: seconds from the pickup to this pickup's first Hello or Impostor
     if (occ && model && ch != null && occ.idAt == null && Math.abs(ch) >= DECIDE) { occ.idAt = nowMs(); occ.idVerdict = ch > 0 ? 'Hello' : 'Impostor'; }
@@ -1534,7 +1539,7 @@
       (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; matched to the background by adding accel ' + nl.add.slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + nl.add.slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
     ui.dataDiag.textContent = 'Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
-      'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
+      'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (model ? ' (model calibrated by leaving out a ' + (model.cvBy || 'pickup') + (model.nDays >= 2 ? '' : '; Impostor verdicts start with a second day') + ')' : '') + '. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     const local = bg.filter(r => r.src === 'this phone').length;
     ui.warn.textContent = bg.length && local < 50 ? 'The background has little or no data from other people on this phone, so the model can partly learn the phone rather than you: an impostor on this phone may score too high. Record a few people with Someone else selected.' : '';
