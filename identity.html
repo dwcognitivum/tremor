@@ -258,7 +258,7 @@
 
 <script>
 (() => {
-  const VERSION = 29;
+  const VERSION = 30;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -484,7 +484,28 @@
       for (let i = 0; i < out.length; i++) f[i] = Number.isFinite(out[i]) ? out[i] : 0;
       return f;
     }
-    return { load, pGesture, features, loaded: () => !!det, meta: () => meta };
+    // second-stage verifier (ijepa swipe_verify.py --export, trained on this phone's own labelled recording): each detected
+    // segment judged as a whole, swipe or handling. Features: length, peak and mean smoothed P(gesture) over the segment's
+    // frames, and per axis of the 100 Hz samples from 30 before to 30 after it: sd, range, rms of first differences, max |gyro|.
+    let ver = null;
+    function loadVerifier(v) { ver = v; }
+    function vfeatures(w, a, b, frames) {   // w: samples (arrays of 6) covering a-30 .. b+30; a, b: segment indices in w
+      const p = frames.map(f => f[1]), n = w.length, out = [(b - a) * 10, p.length ? Math.max(...p) : 0, p.length ? p.reduce((x, y) => x + y, 0) / p.length : 0];
+      const sd = [], rg = [], dr = [], gm = [];
+      for (let c = 0; c < 6; c++) {
+        let m = 0, mn = Infinity, mx = -Infinity, d2 = 0; for (let t = 0; t < n; t++) { const v = w[t][c]; m += v; if (v < mn) mn = v; if (v > mx) mx = v; if (t) d2 += (v - w[t - 1][c]) ** 2; }
+        m /= n; let s2 = 0; for (let t = 0; t < n; t++) s2 += (w[t][c] - m) ** 2;
+        sd.push(Math.sqrt(s2 / n)); rg.push(mx - mn); dr.push(Math.sqrt(d2 / Math.max(1, n - 1)));
+        if (c >= 3) { let g = 0; for (let t = 0; t < n; t++) g = Math.max(g, Math.abs(w[t][c])); gm.push(g); }
+      }
+      return out.concat(sd, rg, dr, gm);
+    }
+    function vscore(x) {
+      let z = ver.baseline;
+      for (const T of ver.trees) { let i = 0; while (!T.leaf[i]) i = x[T.f[i]] <= T.t[i] ? T.l[i] : T.r[i]; z += T.v[i]; }
+      return 1 / (1 + Math.exp(-z));
+    }
+    return { load, pGesture, features, loaded: () => !!det, meta: () => meta, loadVerifier, vfeatures, vscore, verifier: () => ver };
   })();
   // ===== SWIPE-END =====
 
@@ -1099,11 +1120,11 @@
   // ---------- swipe and scroll expert: detector + features in their own worker, per-person model as for holding ----------
   const N_SWIPE = 264, MIN_SWIPES = 15, MAX_SWIPES = 6000;
   const SWIPE_TRAIN = { cont: false, cvNeg: 800, maxNeg: 2000, maxCvOcc: 8 };   // 264 features: smaller samples keep training to seconds
-  let swipeModels = null, swModel = null, ownerSw = [], bgSw = [], swWorker = null, swWorkerOk = true, grid100T = null, swChunk = [], swIdx = 0;
+  let swipeVerifier = null, swipeModels = null, swModel = null, ownerSw = [], bgSw = [], swWorker = null, swWorkerOk = true, grid100T = null, swChunk = [], swIdx = 0;
   // runs in the swipe worker: 100 Hz samples in, detected swipes (onset index + 264 features) out
   function swipeWorkerMain() {
     const STEP = 4, H = 32, CTX = 128, KEEP = 700;   // detector every 40 ms (as good as 20 ms on Oxford), smoothed over 3 frames = 120 ms
-    let buf = [], base = 0, next = null, ps = [], open = null, pending = [], thr = 0.9;
+    let buf = [], base = 0, next = null, ps = [], open = null, pending = [], thr = 0.9, psHist = [];
     const finalize = sg => { if (sg && sg.s1 - sg.s0 >= 8) pending.push(sg); };
     function frame(r, p) {   // streaming version of hmog_gesturedet.segments: gaps <= 100 ms merged, kept if >= 80 ms
       const on = p >= thr;
@@ -1113,7 +1134,14 @@
     function reset(i0) { buf = []; base = i0; next = null; ps = []; open = null; pending = []; }
     self.onmessage = e => {
       const m = e.data;
-      if (m.type === 'load') { try { SWIPE.load(m.models); thr = m.models.threshold || 0.9; } catch (err) { postMessage({ type: 'error', error: String(err) }); } return; }
+      if (m.type === 'load' || m.type === 'verifier') {
+        try {
+          if (m.models) SWIPE.load(m.models);
+          if (m.verifier !== undefined) SWIPE.loadVerifier(m.verifier);
+          thr = SWIPE.verifier() ? SWIPE.verifier().det_threshold : (SWIPE.meta() && SWIPE.meta().threshold) || 0.9;   // with a verifier: detect sensitively, then verify
+        } catch (err) { postMessage({ type: 'error', error: String(err) }); }
+        return;
+      }
       if (m.type === 'reset') { reset(m.i0); return; }
       if (!SWIPE.loaded()) return;
       if (!buf.length || m.i0 !== base + buf.length) reset(m.i0);
@@ -1124,12 +1152,17 @@
         const r = next; next += STEP;
         const p = m.allow ? SWIPE.pGesture(buf.slice(r - H - base, r + H - base), H) : 0;
         ps.push([r, p]);
-        if (ps.length >= 3) { const [a, b, c] = ps.slice(-3); frame(b[0], (a[1] + b[1] + c[1]) / 3); }
+        if (ps.length >= 3) { const [a, b, c] = ps.slice(-3), sm = (a[1] + b[1] + c[1]) / 3; psHist.push([b[0], sm]); if (psHist.length > 3000) psHist.splice(0, 1500); frame(b[0], sm); }
         if (ps.length > 3) ps.shift();
       }
-      while (pending.length && pending[0].s0 + CTX <= end) {
+      while (pending.length && Math.max(pending[0].s0 + CTX, pending[0].s1 + 31) <= end) {
         const sg = pending.shift(), o = sg.s0;
-        if (o - CTX >= base) { const f = SWIPE.features(buf.slice(o - CTX - base, o + CTX - base), CTX, FEAT.gripNodev); postMessage({ type: 'swipe', o, f, pmax: sg.pmax, dur: (sg.s1 - sg.s0) * 10 }, [f.buffer]); }
+        let vs = null;
+        if (SWIPE.verifier() && sg.s0 - 30 >= base) {
+          const w = buf.slice(sg.s0 - 30 - base, sg.s1 + 31 - base), fr = psHist.filter(q => q[0] >= sg.s0 && q[0] <= sg.s1);
+          vs = SWIPE.vscore(SWIPE.vfeatures(w, 30, 30 + sg.s1 - sg.s0, fr));
+        }
+        if (o - CTX >= base) { const f = SWIPE.features(buf.slice(o - CTX - base, o + CTX - base), CTX, FEAT.gripNodev); postMessage({ type: 'swipe', o, f, pmax: sg.pmax, dur: (sg.s1 - sg.s0) * 10, vscore: vs }, [f.buffer]); }
       }
       let keepFrom = end - KEEP;
       if (open) keepFrom = Math.min(keepFrom, open.s0 - CTX - 2);
@@ -1145,7 +1178,7 @@
       swWorker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
       swWorker.onmessage = e => { if (e.data.type === 'swipe') onSwipe(e.data.o, e.data.f, e.data); else if (e.data.type === 'error') { swWorkerOk = false; status('Swipe models: ' + e.data.error); } };
       swWorker.onerror = e => { swWorkerOk = false; status('Swipe detector stopped: ' + (e.message || 'error')); };
-      swWorker.postMessage({ type: 'load', models: swipeModels });
+      swWorker.postMessage({ type: 'load', models: swipeModels, verifier: swipeVerifier });
     } catch (err) { swWorkerOk = false; status('Swipe detector could not start: ' + err.message); }
   }
   // send the 100 Hz samples in ~100 ms chunks; detection only while the phone is in hand and not walking
@@ -1160,9 +1193,10 @@
   const swipeLog = [];   // every detection, for the CSV: is the detector firing on plain holding?
   function onSwipe(o, f, d) {
     if (!occ) return;
-    const logRow = { wall: nowMs(), o, occ: occ.id, ctx, reading: rd.open ? 1 : 0, pmax: d.pmax, dur: d.dur, holder, score: null, llr: null };
+    const logRow = { wall: nowMs(), o, occ: occ.id, ctx, reading: rd.open ? 1 : 0, pmax: d.pmax, dur: d.dur, holder, score: null, llr: null, vscore: d.vscore };
     swipeLog.push(logRow); if (swipeLog.length > 20000) swipeLog.splice(0, 10000);
     ui.swCsv.disabled = false;
+    if (d.vscore != null && swipeVerifier && d.vscore < swipeVerifier.threshold) { logRow.rejected = 1; return; }   // handling, not a swipe
     fire('exSwipe', null);
     occ.swSeen++;
     const rec = { person: personCode(), occ: occ.id, t: nowMs(), f };
@@ -1264,6 +1298,10 @@
       const rows = [];
       if (file.name.endsWith('.json')) {
         const j = JSON.parse(text);
+        if (j.format === 'tremor-identity-swipe-verifier') {
+          swipeVerifier = j; await DB.set('swipeVerifier', j); if (swWorker) swWorker.postMessage({ type: 'verifier', verifier: j });
+          status('Swipe verifier loaded (' + j.trees.length + ' trees): detections are checked as swipe or handling.'); render(); continue;
+        }
         if (j.format === 'tremor-identity-swipe-models') {
           swipeModels = j; await DB.set('swipeModels', j); startSwipeWorker(); status('Swipe models loaded.'); render(); continue;
         }
@@ -1541,7 +1579,7 @@
       (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
       (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; matched to the background by adding accel ' + nl.add.slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + nl.add.slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = 'Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
+    ui.dataDiag.textContent = 'Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (model ? ' (model calibrated by leaving out a ' + (model.cvBy || 'pickup') + (model.nDays >= 2 ? '' : '; Impostor verdicts start with a second day') + ')' : '') + '. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     const local = bg.filter(r => r.src === 'this phone').length;
@@ -1593,8 +1631,8 @@
   }
 
   function saveSwipes() {   // one row per detected swipe or scroll: time, context, reading mode, detector peak, length, model score
-    download('identity_v' + VERSION + '_swipes_' + stamp() + '.csv', ['wall_ms,onset_i100,occasion,context,reading,det_peak,dur_ms,holder,swipe_score,swipe_llr,top_feature,top_term,top_value,top_mean,top_sd,top_weight,max_abs_feature,bias',
-      ...swipeLog.map(r => [r.wall, r.o, r.occ, r.ctx, r.reading, r.pmax.toFixed(4), r.dur, r.holder, num(r.score), num(r.llr), r.top ?? '', ...[r.tc, r.ftop, r.mutop, r.sdtop, r.wtop, r.fmax, r.b].map(v => v == null ? '' : v.toPrecision(6))].join(','))]);
+    download('identity_v' + VERSION + '_swipes_' + stamp() + '.csv', ['wall_ms,onset_i100,occasion,context,reading,det_peak,dur_ms,verifier,rejected,holder,swipe_score,swipe_llr,top_feature,top_term,top_value,top_mean,top_sd,top_weight,max_abs_feature,bias',
+      ...swipeLog.map(r => [r.wall, r.o, r.occ, r.ctx, r.reading, r.pmax.toFixed(4), r.dur, r.vscore == null ? '' : r.vscore.toFixed(4), r.rejected ? 1 : 0, r.holder, num(r.score), num(r.llr), r.top ?? '', ...[r.tc, r.ftop, r.mutop, r.sdtop, r.wtop, r.fmax, r.b].map(v => v == null ? '' : v.toPrecision(6))].join(','))]);
   }
 
   // ---------- controls ----------
@@ -1664,8 +1702,8 @@
   (async () => {
     ui.ver.textContent = 'v' + VERSION;
     try {
-      const [c, cr, m, h, codes, wins, nm, sm, swm, gm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel')]);
-      swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
+      const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier')]);
+      swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
       if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
       cred = cr || null; model = m || null; history = h || [];
