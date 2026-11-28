@@ -227,6 +227,7 @@
   <div class="row">
     <button class="secondary" id="winCsvBtn" disabled>Save windows CSV</button>
     <button class="secondary" id="smpCsvBtn" disabled>Save samples CSV</button>
+    <button class="secondary" id="m100CsvBtn">Save 100 Hz motion + touch labels</button>
     <button class="secondary" id="occCsvBtn" disabled>Save pickups CSV</button>
     <button class="secondary" id="swCsvBtn" disabled>Save swipes CSV</button>
   </div>
@@ -257,7 +258,7 @@
 
 <script>
 (() => {
-  const VERSION = 28;
+  const VERSION = 29;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -772,7 +773,9 @@
     }
     while (grid100T <= t) {   // 10 ms grid for the swipe expert (calibrated, as its training data)
       const a = (grid100T - prev.t) / (t - prev.t);
-      for (let k = 0; k < 6; k++) { const x = prev.v[k] + a * (cur.v[k] - prev.v[k]); swChunk.push(k < 3 ? x * calib.gain : x - calib.bias[k - 3]); }
+      const row = [grid100T];
+      for (let k = 0; k < 6; k++) { const x = prev.v[k] + a * (cur.v[k] - prev.v[k]); const y = k < 3 ? x * calib.gain : x - calib.bias[k - 3]; swChunk.push(y); row.push(y); }
+      row.push(ctx, rd.open ? 1 : 0); rec100.push(row); if (rec100.length > REC100_MAX) rec100.splice(0, rec100.length - REC100_MAX);
       grid100T += 0.01;
     }
     swipeFlush(false);
@@ -1565,6 +1568,21 @@
     download('identity_v' + VERSION + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
       r.holder, r.person, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
+  // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
+  // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
+  const REC100_MAX = 180000, rec100 = [], touchSpans = []; let touchOpen = null;
+  const onTouch = e => {
+    const t = e.timeStamp / 1000;
+    if (e.type === 'touchstart' && touchOpen === null) touchOpen = t;
+    if ((e.type === 'touchend' || e.type === 'touchcancel') && e.touches.length === 0 && touchOpen !== null) { touchSpans.push([touchOpen, t]); touchOpen = null; if (touchSpans.length > 20000) touchSpans.splice(0, 10000); }
+  };
+  for (const ev of ['touchstart', 'touchend', 'touchcancel']) document.addEventListener(ev, onTouch, { passive: true, capture: true });
+  function saveMotion100() {
+    const spans = touchSpans.concat(touchOpen !== null ? [[touchOpen, Infinity]] : []); let j = 0;
+    const rows = rec100.map(r => { while (j < spans.length && spans[j][1] < r[0]) j++; const touching = j < spans.length && spans[j][0] <= r[0] ? 1 : 0;
+      return [r[0].toFixed(3), ...r.slice(1, 7).map(v => v.toPrecision(6)), r[7], r[8], touching].join(','); });
+    download('identity_v' + VERSION + '_motion100_' + stamp() + '.csv', ['t_s,ax,ay,az,gx,gy,gz,context,reading,touching', ...rows]);
+  }
   function saveSamples() {
     download('identity_v' + VERSION + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context,win_ax,win_ay,win_az,win_gx,win_gy,win_gz',
       ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], ...s.slice(9, 15).map(v => v.toPrecision(7))].join(','))]);
@@ -1622,6 +1640,7 @@
   ui.train.addEventListener('click', () => train(true));
   ui.winCsv.addEventListener('click', saveWindows);
   ui.smpCsv.addEventListener('click', saveSamples);
+  document.getElementById('m100CsvBtn').addEventListener('click', saveMotion100);
   ui.occCsv.addEventListener('click', saveOccasions);
   ui.swCsv.addEventListener('click', saveSwipes);
   ui.delOwner.addEventListener('click', async () => { if (!confirm('Delete your enrolled windows, the model and the pickup history from this phone?')) return;
