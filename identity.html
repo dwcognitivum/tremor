@@ -257,13 +257,20 @@
 
 <script>
 (() => {
-  const VERSION = 23;
+  const VERSION = 24;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
   // ---------- constants ----------
   const FS = 50, DT = 1 / FS, WIN = 256, HOP = 128, MAX_GAP_S = 0.1;   // 50 Hz grid, 5.12 s windows, a gap > 100 ms breaks the stream
   const G = 9.81, REST_MIN_S = 10, REST_KEEP_S = 600;        // rest calibration as ijepa/imu_calibrate.py
+  // noise matching: the background's phone (H-MOG's Galaxy S4, flat and still, through the browser path, plus the export's
+  // simulated noise) is 4-10x noisier than an iPhone 17 Pro (accel ~0.005 m/s^2, gyro ~0.0006 rad/s), so a model could
+  // learn 'quiet = owner' and accept anyone on the owner's phone (ijepa/ood_holding.py --quiet: 37% of strangers on the
+  // owner's phone accepted vs 29% once matched). Every sample that goes into a holding or walking window gets white noise
+  // that brings this phone's own noise floor, measured at rest, up to the background's level, per axis.
+  const NOISE_REF = [0.026, 0.027, 0.036, 0.0078, 0.0066, 0.0050];   // accel m/s^2, gyro rad/s, per second of 50 Hz data
+  const FEAT_V = 'noise1';   // enrolment made before noise matching does not fit the new windows
   const ELIGIBLE = new Set(['still', 'flat']);               // contexts the holding expert scores (H-MOG seated holding)
   const ELIGIBLE_FRAC = 0.8;                                  // share of a window's context ticks that must be eligible
   const GAP_END_S = 15;                                       // a pause in motion data longer than this ends the pickup
@@ -713,7 +720,7 @@
   // gyro axes: which of rotationRate (alpha, beta, gamma) is the phone's x, y, z. The spec (and Chrome) has alpha about z,
   // beta about x, gamma about y; Safari passes iOS's x, y, z through as alpha, beta, gamma. gyroCheck confirms or corrects it.
   const GMAP_DEFAULT = IOS ? [0, 1, 2] : [1, 2, 0];
-  let calib = { restS: [], gain: 1, bias: [0, 0, 0], accelSign: IOS ? -1 : 1, gmap: GMAP_DEFAULT, gsign: 1 };   // restS: [|g|, gx, gy, gz] per rest second
+  let calib = { restS: [], noiseS: [], gain: 1, bias: [0, 0, 0], accelSign: IOS ? -1 : 1, gmap: GMAP_DEFAULT, gsign: 1 };   // restS: [|g|, gx, gy, gz] per rest second
   let cred = null, model = null, owner = [], bg = [];   // owner / bg: windows {person, occ, t, f}
   let holder = 'owner';
   let running = false, measuring = false, intervals = [], lastEvT = null, gotEvents = false, noEventTimer = null, wakeLock = null, rateHz = 0;
@@ -777,6 +784,20 @@
     render();
   }
 
+  // this phone's noise per axis (median over rest seconds, calibrated units); none measured yet: taken as 0 (full reference)
+  let noiseAdd = null, spareN = null;
+  function noiseLevels() {
+    if (noiseAdd) return noiseAdd;
+    const ns = calib.noiseS || [], med = k => { const a = ns.map(r => r[k]).sort((p, q) => p - q); return a[Math.floor(a.length / 2)]; };
+    const own = NOISE_REF.map((_, k) => ns.length >= REST_MIN_S ? med(k) * (k < 3 ? calib.gain : 1) : 0);
+    noiseAdd = { own, add: NOISE_REF.map((r, k) => Math.sqrt(Math.max(0, r * r - own[k] * own[k]))), n: ns.length };
+    return noiseAdd;
+  }
+  function gauss() {   // Box-Muller, the spare value kept
+    if (spareN !== null) { const v = spareN; spareN = null; return v; }
+    let u = 0; while (u === 0) u = Math.random();
+    const r = Math.sqrt(-2 * Math.log(u)), a = 2 * Math.PI * Math.random(); spareN = r * Math.sin(a); return r * Math.cos(a);
+  }
   function onSample(t, raw, hasLin) {
     tNow = t;
     restUpdate(raw);
@@ -785,10 +806,11 @@
     ctxSample(c, hasLin ? raw.slice(6, 9) : null);
     if (++tickN % TICK === 0) ctxTick();
     const i = sampleIdx++;
-    samples.push([i, t, ...c, ctx]);
+    const na = noiseLevels().add, cw = c.map((v, k) => v + na[k] * gauss());   // windows get the matched noise; the gate does not
+    samples.push([i, t, ...c, ctx, ...cw]);
     if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
     if (!segBuf) { segBuf = { i0: i, ch: [[], [], [], [], [], []] }; ctxBuf = []; }
-    for (let k = 0; k < 6; k++) segBuf.ch[k].push(c[k]);
+    for (let k = 0; k < 6; k++) segBuf.ch[k].push(cw[k]);
     ctxBuf.push(ctx);
     if (segBuf.ch[0].length === WIN) {   // 5.12 s windows every 2.56 s (50% overlap): keep the second half as the next window's start
       const w = { i0: segBuf.i0, ch: segBuf.ch.map(c => c.slice()) }, cx = ctxBuf.slice();
@@ -802,7 +824,7 @@
     restBlock.push(raw);
     if (restBlock.length < FS) return;
     const m = [0, 1, 2, 3, 4, 5].map(k => restBlock.reduce((s, v) => s + v[k], 0) / FS);
-    const sd = [0, 1, 2].map(k => Math.sqrt(restBlock.reduce((s, v) => s + (v[k] - m[k]) ** 2, 0) / FS));
+    const sd6 = [0, 1, 2, 3, 4, 5].map(k => Math.sqrt(restBlock.reduce((s, v) => s + (v[k] - m[k]) ** 2, 0) / FS)), sd = sd6.slice(0, 3);
     restBlock = [];
     const gn = Math.hypot(m[0], m[1], m[2]);
     if (Math.abs(m[2]) / (gn + 1e-9) > 0.9 && Math.hypot(...sd) < 0.15) {
@@ -812,6 +834,8 @@
       }
       calib.restS.push([gn, m[3], m[4], m[5]]);
       if (calib.restS.length > REST_KEEP_S) calib.restS.shift();
+      (calib.noiseS = calib.noiseS || []).push(sd6); if (calib.noiseS.length > REST_KEEP_S) calib.noiseS.shift();
+      noiseAdd = null;
       if (calib.restS.length >= REST_MIN_S) {
         const med = k => { const a = calib.restS.map(r => r[k]).sort((p, q) => p - q); return a[Math.floor(a.length / 2)]; };
         calib.gain = G / med(0); calib.bias = [med(1), med(2), med(3)];
@@ -1486,7 +1510,8 @@
     ui.diag.textContent = 'Rate ' + (rateHz || '–') + '/s. Rest seconds ' + calib.restS.length + (calib.restS.length < REST_MIN_S ? ' (need ' + REST_MIN_S + ': lay the phone flat; nothing is scored before)' : '') +
       ', accel gain ' + calib.gain.toFixed(4) + ', gyro bias ' + calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (calib.accelSign > 0 ? '+' : '−') +
       ', gyro axes x=' + 'αβγ'[calib.gmap[0]] + ' y=' + 'αβγ'[calib.gmap[1]] + ' z=' + 'αβγ'[calib.gmap[2]] + (calib.gsign < 0 ? ' (negated)' : '') +
-      (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.';
+      (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
+      (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; matched to the background by adding accel ' + nl.add.slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + nl.add.slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
     ui.dataDiag.textContent = 'Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
@@ -1516,8 +1541,8 @@
       r.holder, r.person, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   function saveSamples() {
-    download('identity_v' + VERSION + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context',
-      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8]].join(','))]);
+    download('identity_v' + VERSION + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context,win_ax,win_ay,win_az,win_gx,win_gy,win_gz',
+      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], ...s.slice(9, 15).map(v => v.toPrecision(7))].join(','))]);
   }
   function saveOccasions() {
     download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr,first_verdict,seconds_to_first_verdict',
@@ -1604,6 +1629,16 @@
       for (const w of wins || []) ({ owner, bg, owner_swipe: ownerSw, bg_swipe: bgSw, owner_walk: ownerWalk, bg_walk: bgWalk })[w.kind || 'bg'].push(w);
       ownerSw.sort((a, b) => a.t - b.t); ownerWalk.sort((a, b) => a.t - b.t);
       owner.sort((a, b) => a.t - b.t);
+      // v24 noise matching: holding and walking windows made before it (yours, and others' recorded on this phone) no longer
+      // fit, so they and the models trained on them go; swipes are not noise-matched and stay
+      if ((await DB.get('featV')) !== FEAT_V) {
+        const had = owner.length + ownerWalk.length;
+        const old = r => r.kind === 'owner' || r.kind === 'owner_walk' || ((r.kind === 'bg' || r.kind === 'bg_walk') && r.src === 'this phone');
+        await DB.deleteWins(old);
+        owner = []; ownerWalk = []; bg = bg.filter(r => r.src !== 'this phone'); bgWalk = bgWalk.filter(r => r.src !== 'this phone');
+        model = null; gaitModel = null; await DB.set('model', null); await DB.set('gaitModel', null); await DB.set('featV', FEAT_V);
+        if (had) status('v24 matches this phone\'s sensor noise to the background, so the holding and walking enrolment was reset: do 3 pickups with Strong unlock again. Swipes are kept.');
+      }
       // models trained before v23 could carry a runaway bias (the swipe model's was -1.4e10): drop them and retrain
       const broken = x => x && !(Number.isFinite(x.b) && Math.abs(x.b) < 1000 && Array.from(x.w || []).every(v => Number.isFinite(v) && Math.abs(v) < 1000));
       const dropped = [];
