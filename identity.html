@@ -259,7 +259,7 @@
 
 <script>
 (() => {
-  const VERSION = 39;
+  const VERSION = 40;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1561,7 +1561,7 @@
       const learnS = Math.round(occ.enrolled * HOP / FS);
       if (session.state === 'check') return { title: 'Hold it as you normally do, or tap Strong unlock', sub: 'Something changed and your models are checking it is still you.', btn: ['Strong unlock', strongUnlock] };
       if (session.state === 'in' && occ.verified) return { title: 'Signed in: use it normally', sub: 'Nothing more to do. This pickup is teaching your models (' + learnS + ' s learned so far). Put it down whenever you like; then pick it up again without unlocking to see whether your models recognise you.' };
-      if (session.state === 'in') return { title: 'Recognised by your models', sub: 'Signed in without a Strong unlock: ' + session.by + '. This pickup does not teach the models; a Strong unlock would.', btn: ['Strong unlock', strongUnlock] };
+      if (session.state === 'in') return { title: 'Recognised by your models', sub: 'Signed in without a Strong unlock: ' + session.by + '. Nothing to do. (Optional: a Strong unlock would also make this pickup teach your models.)' };
       if (!occ.pickDone) return { title: 'Hold it as you normally do', sub: 'Your models are judging who picked it up.' };
       return { title: 'Tap Strong unlock', sub: (occ.judged ? 'Your models did not recognise this pickup' + (session.why ? ' (' + session.why + ')' : '') + '. A Strong unlock signs you in and teaches them this position.'
         : policy === 'unlock' ? 'Every pickup needs a Strong unlock (Setup: After a put-down).' : 'A Strong unlock anchors things; after it your models judge the next pickups.'), btn: ['Strong unlock', strongUnlock] };
