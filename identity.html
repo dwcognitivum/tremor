@@ -259,7 +259,7 @@
 
 <script>
 (() => {
-  const VERSION = 38;
+  const VERSION = 39;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1557,6 +1557,15 @@
           prog: Math.min(1, owner.length / MIN_WIN), progText: owner.length + ' of ' + MIN_WIN + ' still windows' }
       : { title: 'Pick the phone up', sub: 'Then tap Strong unlock. Confirmed pickups so far: ' + groupOcc(owner).length + ' of ' + MIN_OCC + '.' };
     if (!occ.verified && (!model || enrolledOcc() < MIN_OCC)) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are. Confirmed so far: ' + enrolledOcc() + ' of ' + MIN_OCC + '.', btn: ['Strong unlock', strongUnlock] };
+    if (model && holder === 'owner') {   // the session model: nothing has to be 'completed'; say what state the pickup is in
+      const learnS = Math.round(occ.enrolled * HOP / FS);
+      if (session.state === 'check') return { title: 'Hold it as you normally do, or tap Strong unlock', sub: 'Something changed and your models are checking it is still you.', btn: ['Strong unlock', strongUnlock] };
+      if (session.state === 'in' && occ.verified) return { title: 'Signed in: use it normally', sub: 'Nothing more to do. This pickup is teaching your models (' + learnS + ' s learned so far). Put it down whenever you like; then pick it up again without unlocking to see whether your models recognise you.' };
+      if (session.state === 'in') return { title: 'Recognised by your models', sub: 'Signed in without a Strong unlock: ' + session.by + '. This pickup does not teach the models; a Strong unlock would.', btn: ['Strong unlock', strongUnlock] };
+      if (!occ.pickDone) return { title: 'Hold it as you normally do', sub: 'Your models are judging who picked it up.' };
+      return { title: 'Tap Strong unlock', sub: (occ.judged ? 'Your models did not recognise this pickup' + (session.why ? ' (' + session.why + ')' : '') + '. A Strong unlock signs you in and teaches them this position.'
+        : policy === 'unlock' ? 'Every pickup needs a Strong unlock (Setup: After a put-down).' : 'A Strong unlock anchors things; after it your models judge the next pickups.'), btn: ['Strong unlock', strongUnlock] };
+    }
     // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
     const sw = swipeModels ? occ.swSeen : 0, gw = bgWalk.length ? occ.gSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET, gw / HOLD_TARGET));
     const progText = heldS + ' of 30 s in hand' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '') + (gw ? ' · ' + Math.round(gw * HOP / FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
