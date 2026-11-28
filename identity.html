@@ -252,12 +252,12 @@
 
 <details>
   <summary>How it works</summary>
-  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second, gyro in rad/s, axes in the Android convention used by the training data (face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain (to 9.81) and the gyro bias; at least 10 such seconds are needed. Context gate: the rules from the context detector page, every 0.24 s. Holding expert: every 5.12 s window that was held still (in hand, seated or standing, not walking) gives 130 features (60 per-axis statistics and band energies plus 70 grip, tilt, tremor and coupling features, with the device-like ones dropped) and is scored by a logistic model trained on this phone: your windows against other people's (the background). Your windows come only from pickups confirmed by a strong unlock (passkey with Face ID, Touch ID or the device code) while Owner is selected. Continuity expert: the first four held windows after a strong unlock form a snapshot model, which scores the rest of that pickup only; a put-down ends it. A pickup's evidence is the mean window score turned into a log-likelihood ratio by a calibration fitted on this phone (each of your pickups is scored by a model trained without it; impostors are background people left out of training). Holding and continuity overlap, so within a pickup their ratios are summed and divided by 1 plus their measured correlation; one pickup counts for at most ±6 (about 400 to 1). Separate pickups add up while the phone is put down for less than two minutes; a longer put-down, the page being hidden, or Handed over starts afresh. Walking is shown but not scored (gait expert pending), and swipe evidence is pending too. With Someone else selected, held windows are stored as background for this phone, which is the most useful background there is: another person on the owner's phone. Evidence above +2.3 (10 to 1) reads as owner, below −2.3 as someone else.</p>
+  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second, gyro in rad/s, axes in the Android convention used by the training data (face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain (to 9.81) and the gyro bias; at least 10 such seconds are needed. Context gate: the rules from the context detector page, every 0.24 s. Holding expert: every 5.12 s window that was held still (in hand, seated or standing, not walking) gives 130 features (60 per-axis statistics and band energies plus 70 grip, tilt, tremor and coupling features, with the device-like ones dropped) and is scored by a logistic model trained on this phone: your windows against other people's (the background). Your windows come only from pickups confirmed by a strong unlock (passkey with Face ID, Touch ID or the device code) while Owner is selected. Continuity expert: the first four held windows after a strong unlock form a snapshot model, which scores the rest of that pickup only; a put-down ends it. A pickup's evidence is the mean window score turned into a log-likelihood ratio by a calibration fitted on this phone (each of your pickups is scored by a model trained without it; impostors are background people left out of training). Holding and continuity overlap, so within a pickup their ratios are summed and divided by 1 plus their measured correlation; one pickup counts for at most ±6 (about 400 to 1). After a put-down of less than two minutes, earlier pickups give the next one a head start of at most +1 (about 3 to 1), fading over those two minutes, and evidence against the owner carries in full; a longer put-down, the page being hidden, or Handed over starts afresh. Walking is shown but not scored (gait expert pending), and swipe evidence is pending too. With Someone else selected, held windows are stored as background for this phone, which is the most useful background there is: another person on the owner's phone. Evidence above +2.3 (10 to 1) reads as owner, below −2.3 as someone else.</p>
 </details>
 
 <script>
 (() => {
-  const VERSION = 24;
+  const VERSION = 25;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -957,9 +957,16 @@
     if (tickN % (TICK * 4) === 0) render();
   }
   function newChain() { chain = { id: 'c' + Date.now(), done: 0, n: 0 }; }
+  // a put-down breaks the chain of custody: whoever picks the phone up next is a new question. Earlier pickups' evidence
+  // for the owner carries over as a head start of at most CARRY_MAX (~3 to 1, 'owners mostly pick up their own phone'),
+  // fading to 0 over the CHAIN_RESET_S gap: before v25 the whole sum carried (+21 after ten quick pickups), so a stranger
+  // with any small positive of his own got Hello. Evidence against the owner carries in full (the safe direction).
+  const CARRY_MAX = 1.0;
   function startOccasion(wall) {
     if (!chain || lastPutDown === null || wall - lastPutDown > CHAIN_RESET_S * 1000) newChain();
-    occ = { id: 'o' + wall, chain: chain.id, start: wall, end: null, verified: false, holder, person: personCode(),
+    const fade = lastPutDown === null ? 0 : Math.max(0, 1 - (wall - lastPutDown) / (CHAIN_RESET_S * 1000));
+    const carry = chain.done > 0 ? Math.min(CARRY_MAX, chain.done) * fade : chain.done;
+    occ = { id: 'o' + wall, chain: chain.id, carry, start: wall, end: null, verified: false, holder, person: personCode(),
       n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, snapWin: [], snap: null, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0 };
   }
   function endOccasion(wall) {
@@ -1058,7 +1065,7 @@
     if (g != null) v = v == null ? g : (v + g) / (1 + RHO_GAIT);
     return v == null ? null : cap(v);
   }
-  const chainLLR = () => chain ? chain.done + (occ && occ.chain === chain.id ? (occ.fused || 0) : 0) : null;
+  const chainLLR = () => chain ? (occ && occ.chain === chain.id ? (occ.carry || 0) + (occ.fused || 0) : chain.done) : null;   // what the verdict may use
   function trimOwner() {
     if (owner.length <= MAX_ENROL) return;
     const cut = owner[owner.length - MAX_ENROL].t;
@@ -1332,6 +1339,8 @@
     if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, use it normally for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
       : { title: heldS >= 30 ? 'Done: put the phone down' : 'They use it normally…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s in hand' };
     if (!occ) return model && enrolledOcc() >= MIN_OCC ? { title: 'Pick the phone up and use it', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
+      : groupOcc(owner).length >= MIN_OCC && !rd.ok ? { title: 'Pick the phone up and hold it steadily', sub: 'Then tap Strong unlock. Before it can learn you it still needs ' + rd.why.join(', ') + '. Only steady in-hand seconds after a Strong unlock count.',
+          prog: Math.min(1, owner.length / MIN_WIN), progText: owner.length + ' of ' + MIN_WIN + ' still windows' }
       : { title: 'Pick the phone up', sub: 'Then tap Strong unlock. Confirmed pickups so far: ' + groupOcc(owner).length + ' of ' + MIN_OCC + '.' };
     if (!occ.verified && (!model || enrolledOcc() < MIN_OCC)) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are. Confirmed so far: ' + enrolledOcc() + ' of ' + MIN_OCC + '.', btn: ['Strong unlock', strongUnlock] };
     // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
@@ -1449,7 +1458,7 @@
     // verdict: the CURRENT pickup's own evidence decides; a put-down and pickup could be anyone, so earlier pickups are
     // added only when they point the same way as this one (they can strengthen a verdict, never create one)
     const cur = occ && (occ.n || occ.cn || occ.swn || occ.gn) && occ.fused != null ? occ.fused : null;
-    const prior = chain && occ && occ.chain === chain.id ? chain.done : 0;
+    const prior = chain && occ && occ.chain === chain.id ? occ.carry || 0 : 0;
     const ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
     // time to identify: seconds from the pickup to this pickup's first Hello or Impostor
     if (occ && model && ch != null && occ.idAt == null && Math.abs(ch) >= DECIDE) { occ.idAt = Date.now(); occ.idVerdict = ch > 0 ? 'Hello' : 'Impostor'; }
