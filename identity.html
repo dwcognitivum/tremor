@@ -258,7 +258,7 @@
 
 <script>
 (() => {
-  const VERSION = 31;
+  const VERSION = 32;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -272,7 +272,10 @@
   // that brings this phone's own noise floor, measured at rest, up to the background's level, per axis.
   const NOISE_REF = [0.026, 0.027, 0.036, 0.0078, 0.0066, 0.0050];   // accel m/s^2, gyro rad/s, per second of 50 Hz data
   const FEAT_V = 'noise1';   // enrolment made before noise matching does not fit the new windows
-  const ELIGIBLE = new Set(['still', 'flat']);               // contexts the holding expert scores (H-MOG seated holding)
+  // contexts the holding expert scores: held at an angle. Not 'flat' (within 18 deg of level): a phone on a pillow on the lap
+  // read as flat and drifted its pickup to -5.7 (v31); seated H-MOG holding is that flat ~1% of the time (median person),
+  // the owner's own in-hand recordings never. Flat for REST_END_S in a row = resting, which ends the pickup like a put-down.
+  const ELIGIBLE = new Set(['still']), REST_END_S = 10;
   const ELIGIBLE_FRAC = 0.8;                                  // share of a window's context ticks that must be eligible
   const GAP_END_S = 15;                                       // a pause in motion data longer than this ends the pickup
   const PUTDOWN_S = 2;                                        // on a surface this long ends a pickup
@@ -775,7 +778,7 @@
   let grav = null, gravFast = null, ema = null, F = null, stepS = null, tiltBuf = [], lastWalkT = -10, lastSwingT = -10, lastCadence = 0, vehEma = 0, inVehicle = false;
   let ctx = 'none', tickN = 0, tNow = 0;
   // pickups
-  let occ = null, chain = null, surfaceSince = null, lastPutDown = null, history = [], training = false;
+  let flatSince = null, occ = null, chain = null, surfaceSince = null, lastPutDown = null, history = [], training = false;
 
   // ---------- capture: devicemotion -> 50 Hz grid in the training convention ----------
   function onMotion(e) {
@@ -989,9 +992,13 @@
   function ctxTick() {
     ctx = ctxClassify();
     const wall = nowMs();
+    if (ctx === 'flat') { if (flatSince === null) flatSince = wall; } else flatSince = null;
     if (ctx === 'surface') {
       if (surfaceSince === null) surfaceSince = wall;
       if (occ && wall - surfaceSince >= PUTDOWN_S * 1000) endOccasion(surfaceSince);
+    } else if (flatSince !== null && wall - flatSince >= REST_END_S * 1000) {
+      surfaceSince = null;
+      if (occ) endOccasion(flatSince);   // resting on a lap or cushion: not held; whoever lifts it next is a new pickup
     } else {
       surfaceSince = null;
       if (!occ) startOccasion(wall);
@@ -1029,7 +1036,7 @@
   }
   function breakStream(why) {   // lost track of the phone: end the pickup and start the evidence afresh
     if (occ) endOccasion(nowMs());
-    chain = null; lastPutDown = null; surfaceSince = null;
+    chain = null; lastPutDown = null; surfaceSince = null; flatSince = null;
     if (why) status('Evidence reset: ' + why + '.');
   }
   const personCode = () => holder === 'owner' ? (ui.ownerCode.value.trim() || 'me') : ('other:' + (ui.otherCode.value.trim() || 'p'));
@@ -1655,7 +1662,7 @@
     }
     if (!window.isSecureContext) { status('Not on HTTPS, so the browser will not deliver sensor data.'); return; }
     running = true; measuring = true; intervals = []; lastEvT = null; gotEvents = false; prev = null; segBuf = null; restBlock = [];
-    ctxReset(); occ = null; chain = null; lastPutDown = null; surfaceSince = null;
+    ctxReset(); occ = null; chain = null; lastPutDown = null; surfaceSince = null; flatSince = null;
     window.addEventListener('devicemotion', onMotion);
     ui.start.textContent = 'Stop'; status('Measuring the sample rate.');
     noEventTimer = setTimeout(() => { if (!gotEvents) status('No motion data is arriving. Check HTTPS and motion access.'); }, 3000);
