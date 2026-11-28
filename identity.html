@@ -240,6 +240,7 @@
     <button class="secondary" id="regBtn">Register passkey</button>
     <button class="secondary" id="bgBtn">Load background</button>
     <button class="secondary" id="trainBtn" disabled>Train now</button>
+    <button class="secondary" id="policyBtn">After a put-down: models decide</button>
   </div>
   <input type="file" id="bgFile" accept=".json,.csv,application/json,text/csv" multiple hidden>
   <p class="diag" id="diag"></p>
@@ -258,7 +259,7 @@
 
 <script>
 (() => {
-  const VERSION = 36;
+  const VERSION = 38;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1028,60 +1029,103 @@
       surfaceSince = null;
       if (!occ) startOccasion(wall);
     }
-    if (session.state !== 'out' && wall - session.lastFor > CHECK_S * 1000) sessionEnd('no expert could confirm you for ' + CHECK_S + ' s');
+    if (occ && session.state === 'out' && !occ.pickDone && dataS(occ.startI) > PICKUP_S) { occ.pickDone = true; session.why = 'your models were not sure who picked it up'; }
+    if (session.state !== 'out' && dataS(session.lastForI) > CHECK_S) sessionEnd('no expert could confirm you for ' + CHECK_S + ' s');
     if (tickN % (TICK * 4) === 0) render();
   }
-  // ---------- session (v36): Strong unlock signs in, a put-down signs out, and in between the experts vote ----------
-  // Identity comes from the Strong unlock; motion only answers 'has the holder changed since?'. Votes over the last ~20-30 s:
-  //   continuity  FOR when the windows still match the reference taken after the unlock; otherwise it abstains (a change
-  //               of posture scores like a change of person, so it never votes against)
-  //   holding, walking (the long-term models)  FOR at evidence >= +2.3, AGAINST at <= -2.3 once IMPOSTOR_DAYS are enrolled
-  // Any FOR keeps the session (FOR from a long-term model without continuity: the reference is taken again in the new
-  // position). AGAINST with no FOR signs out at once. No FOR for CHECK_S seconds signs out. Only signed-in windows enrol.
-  const CHECK_S = 25, CONT_K = 4, REF_GRACE_S = 40, WALK_BOOT_S = 120, VOTE_SPAN_S = 30;
-  let session = { state: 'out', lastFor: 0, why: '', votes: {} }, sessLog = [];
+  // ---------- session: one Strong unlock anchors it; from then on the models are the nerve centre ----------
+  // Votes over the last ~20-30 s of holding or walking windows:
+  //   continuity  FOR when the windows match the session's reference (taken after a sign-in, kept REF_KEEP_S across
+  //               put-downs); otherwise it abstains: a change of posture scores like a change of person
+  //   holding, walking (the long-term models)  FOR at evidence >= +2.3, AGAINST at <= -2.3 once IMPOSTOR_DAYS are enrolled,
+  //               judged only on windows since continuity last agreed (or since the pickup)
+  // Signed in: any FOR keeps the session (a long-term FOR without continuity takes a new reference); AGAINST with no FOR
+  // signs out at once; no FOR for CHECK_S seconds of data signs out. A put-down (or resting flat) always signs out.
+  // After a put-down (policy 'models', within ANCHOR_KEEP_S of a Strong unlock): the models judge the new pickup for up to
+  // PICKUP_S seconds and sign in on a FOR (continuity then needs CONT_SIGN_K windows and calibrated evidence of 10 to 1),
+  // lock on AGAINST, and ask for a Strong unlock when not sure. Policy 'unlock': every pickup needs a Strong unlock.
+  // Only windows of a pickup confirmed by a Strong unlock, while signed in, teach the long-term models.
+  // Timers count seconds of motion DATA (sampleIdx): Safari pauses motion events while the page scrolls.
+  const CHECK_S = 25, PICKUP_S = 25, CONT_K = 4, CONT_SIGN_K = 3, REF_GRACE_S = 40, REF_KEEP_S = 600, ANCHOR_KEEP_S = 12 * 3600, WALK_BOOT_S = 120, VOTE_SPAN_S = 30;
+  const dataS = i => (sampleIdx - i) / FS;
+  let session = { state: 'out', lastFor: 0, lastForI: 0, why: '', by: '', anchorAt: 0, votes: {} }, sessLog = [];
+  let ref = null;          // the session's reference: { snap, win, startI, fitting }
+  let policy = 'models';   // after a put-down: 'models' decide who picked it up | 'unlock': Strong unlock at every pickup
+  const anchored = () => !!model && session.anchorAt > 0 && nowMs() - session.anchorAt < ANCHOR_KEEP_S * 1000;
   function sessSet(state, why) {
     if (session.state === state) return;
     session.state = state; if (why != null) session.why = why;
-    sessLog.push({ t: nowMs(), state, why: why || '' }); if (sessLog.length > 500) sessLog.shift();
+    sessLog.push({ t: nowMs(), state, why: why || '', by: session.by }); if (sessLog.length > 500) sessLog.shift();
+  }
+  function newRef() { ref = { snap: null, win: [], startI: sampleIdx, fitting: false }; if (occ) { occ.csHist = []; occ.csum = 0; occ.cn = 0; occ.cont = null; } }
+  async function buildRef(r) {
+    if (bg.length < 20) { status('The session reference needs background windows (Load background).'); return; }
+    r.fitting = true; snapBusy++;
+    try { const snap = await runJob('snap', { pos: r.win, neg: sample(bg.map(x => x.f), M.MAX_NEG, rng(r.startI)) }); if (ref === r) { r.snap = snap; render(); } }
+    catch (err) { status('Session reference failed: ' + err.message); }
+    finally { r.fitting = false; snapBusy--; }
   }
   function sessionStart() {   // a Strong unlock succeeded
     const now = nowMs();
     if (!occ) startOccasion(now);
-    occ.verified = true; occ.snapWin = []; occ.snap = null; occ.csum = 0; occ.cn = 0; occ.cont = null; occ.csHist = [];
-    occ.unlockAt = now; occ.refUntil = now + REF_GRACE_S * 1000;
-    if (holder === 'owner') { session.lastFor = now; session.votes = {}; sessSet('in', ''); }
+    if (!occ.pickDone) occ.judged = false;   // unlocked before the models had decided: not a test of them
+    occ.verified = true; occ.strong = true; occ.unlockAt = now; occ.pickDone = true;
+    if (holder === 'owner') { newRef(); session.anchorAt = now; session.by = 'Strong unlock'; session.lastFor = now; session.lastForI = sampleIdx; session.votes = {}; sessSet('in', ''); }
   }
   function sessionEnd(why) {
     sessSet('out', why);
-    if (occ) { occ.verified = false; occ.snap = null; occ.snapWin = []; occ.csHist = []; }
+    if (occ) { occ.verified = false; occ.pickDone = true; }
   }
   function sessionStep(kind) {   // after a scored holding ('hold') or walking ('walk') window
-    if (session.state === 'out' || !occ) return;
-    const now = nowMs(), mean = a => a.reduce((x, y) => x + y, 0) / a.length;
-    const contFor = kind === 'hold' && !!occ.snap && occ.csHist.length >= 2 && mean(occ.csHist.slice(-CONT_K)) > 0;
-    if (contFor || !occ.snap) occ.changeAt = now;   // the last moment continuity agreed (or there was no reference to differ from)
+    if (!occ || holder !== 'owner') return;
+    const pending = session.state === 'out' && !occ.pickDone;   // a pickup the models are still judging
+    if (session.state === 'out' && !pending) return;
+    const now = nowMs(), mean = a => a.reduce((x, y) => x + y, 0) / a.length, refOk = !!(ref && ref.snap);
+    const contStay = kind === 'hold' && refOk && occ.csHist.length >= 2 && mean(occ.csHist.slice(-CONT_K)) > 0;
+    const contSign = kind === 'hold' && refOk && occ.csHist.length >= CONT_SIGN_K && !!(model && model.ccalib) &&
+      llrB(model.ccalib, mean(occ.csHist.slice(-SIT_WIN)), Math.min(occ.csHist.length, SIT_WIN)) >= DECIDE;
+    const contFor = pending ? contSign : contStay;
+    if (!pending && (contFor || !refOk)) occ.changeAt = now;   // the last moment continuity agreed (or there was no reference to differ from)
     // once continuity has dropped, the long-term models judge only what came AFTER it: averaged with the windows from
     // before, a newcomer's first seconds would be outvoted by the owner's last ones (and the reference taken on him)
-    const since = Math.max(now - VOTE_SPAN_S * 1000, occ.snap && !contFor ? occ.changeAt : 0);
+    const since = pending ? occ.start - 1 : Math.max(now - VOTE_SPAN_S * 1000, refOk && !contFor ? occ.changeAt : 0);
     const lt = (hist, mdl) => {
       const r = hist.filter(e => e.t > since).map(e => e.s).slice(-SIT_WIN);
       if (!mdl || !mdl.calib || !r.length) return 'unsure';
       const l = llrB(mdl.calib, mean(r), r.length);
       return l >= DECIDE ? 'for' : l <= -DECIDE && (mdl.nDays || 1) >= IMPOSTOR_DAYS ? 'against' : 'unsure';
     };
-    const v = { cont: contFor ? 'for' : 'abstain',
-      hold: lt(occ.hsHist, model), walk: lt(occ.gsHist, gaitModel) };
+    const v = { cont: contFor ? 'for' : 'abstain', hold: lt(occ.hsHist, model), walk: lt(occ.gsHist, gaitModel) };
     session.votes = v;
-    const building = kind === 'hold' && !occ.snap && now < occ.refUntil;                       // the reference is being taken
+    const against = v.hold === 'against' || v.walk === 'against';
+    if (pending) {
+      const by = v.cont === 'for' ? 'the same hold as before the put-down' : v.hold === 'for' ? 'your holding model' : v.walk === 'for' ? 'your walking model' : '';
+      if (by && !against) {
+        session.by = by; session.lastFor = now; session.lastForI = sampleIdx; occ.pickDone = true; occ.modelIn = by; sessSet('in', '');
+        if (v.cont !== 'for') newRef();
+      } else if (against) { occ.pickDone = true; session.why = 'your models say this is not you'; }
+      return;
+    }
+    const building = kind === 'hold' && !!ref && !refOk && dataS(ref.startI) < REF_GRACE_S;       // the reference is being taken
     const walkBoot = kind === 'walk' && !gaitModel && now - occ.unlockAt < WALK_BOOT_S * 1000;   // no walking model yet: walking after an unlock teaches it
     if (v.cont === 'for' || v.hold === 'for' || v.walk === 'for' || building || walkBoot) {
-      session.lastFor = now; sessSet('in', '');
-      if (kind === 'hold' && occ.snap && v.cont !== 'for' && occ.csHist.length >= CONT_K) {   // moved, and a long-term model vouches: new reference
-        occ.snap = null; occ.snapWin = []; occ.csHist = []; occ.csum = 0; occ.cn = 0; occ.cont = null; occ.refUntil = now + REF_GRACE_S * 1000;
-      }
-    } else if (v.hold === 'against' || v.walk === 'against') sessionEnd('your long-term models say this is not you');
+      session.lastFor = now; session.lastForI = sampleIdx; sessSet('in', '');
+      if (kind === 'hold' && refOk && v.cont !== 'for' && occ.csHist.length >= CONT_K) newRef();   // moved, and a long-term model vouches: new reference
+    } else if (against) sessionEnd('your long-term models say this is not you');
     else sessSet('check', null);
+  }
+  // maturity: what the long-term holding model has to go on, and how often the models recognised the owner lately.
+  // Holding angles: 20-degree cells of pitch and roll (from the windows' mean acceleration) with at least 3 enrolled windows.
+  function maturity() {
+    const days = new Set(owner.map(r => Math.floor(r.t / 864e5))).size, picks = groupOcc(owner).length, cells = new Map();
+    for (const r of owner) { const k = Math.round(Math.atan2(-r.f[0], Math.hypot(r.f[1], r.f[2])) * 9 / Math.PI) + ':' + Math.round(Math.atan2(r.f[1], r.f[2]) * 9 / Math.PI); cells.set(k, (cells.get(k) || 0) + 1); }
+    const judged = history.filter(h => h.judged).slice(0, 20);
+    return { days, picks, angles: [...cells.values()].filter(n => n >= 3).length, judged: judged.length, rec: judged.filter(h => h.modelIn).length };
+  }
+  function maturityText(m) {
+    return 'Maturity: ' + m.days + ' day' + (m.days === 1 ? '' : 's') + ', ' + m.picks + ' confirmed pickups, ' + m.angles + ' holding angle' + (m.angles === 1 ? '' : 's') + ' known. ' +
+      (m.days < 2 ? 'From a 2nd day it checks itself across days. ' : '') + (m.days < IMPOSTOR_DAYS ? 'From ' + IMPOSTOR_DAYS + ' days it may vote against a holder (' + (IMPOSTOR_DAYS - m.days) + ' to go). ' : 'It may vote against a holder. ') +
+      (m.judged ? 'Your models recognised you on ' + m.rec + ' of the last ' + m.judged + ' pickups they judged.' : 'No pickups judged by the models yet.');
   }
   function newChain() { chain = { id: 'c' + nowMs(), done: 0, n: 0 }; }
   // a put-down breaks the chain of custody: whoever picks the phone up next is a new question. Earlier pickups' evidence
@@ -1093,8 +1137,10 @@
     if (!chain || lastPutDown === null || wall - lastPutDown > CHAIN_RESET_S * 1000) newChain();
     const fade = lastPutDown === null ? 0 : Math.max(0, 1 - (wall - lastPutDown) / (CHAIN_RESET_S * 1000));
     const carry = chain.done > 0 ? Math.min(CARRY_MAX, chain.done) * fade : chain.done;
-    occ = { id: 'o' + wall, chain: chain.id, carry, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, snapWin: [], snap: null, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0, hsHist: [], gsHist: [], csHist: [], refUntil: 0, unlockAt: 0, changeAt: 0 };
+    if (ref && wall - session.lastFor > REF_KEEP_S * 1000) ref = null;   // the reference is too old to speak for anyone
+    const judge = policy === 'models' && holder === 'owner' && anchored();   // the models judge this pickup
+    occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, strong: false, start: wall, end: null, verified: false, holder, person: personCode(),
+      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
   }
   function endOccasion(wall) {
     if (!occ) return;
@@ -1103,7 +1149,7 @@
     chain.done += occ.fused || 0; chain.n++;
     const row = { id: occ.id, start: occ.start, held: occ.held, n: occ.n, holder: occ.holder, person: occ.person, verified: occ.verified,
       hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled, swipes: occ.swSeen, swipe: occ.swipe, walkWin: occ.gSeen, gait: occ.gait,
-      idS: occ.idAt != null ? Math.round((occ.idAt - occ.start) / 1000) : null, idVerdict: occ.idVerdict || '' };
+      idS: occ.idAt != null ? Math.round((occ.idAt - occ.start) / 1000) : null, idVerdict: occ.idVerdict || '', judged: !!occ.judged, modelIn: occ.modelIn || '', strong: !!occ.strong };
     history.unshift(row); if (history.length > 200) history.pop();
     DB.set('history', history);
     const learned = occ.enrolled > 0 || occ.swEnrolled > 0 || occ.gEnrolled > 0 || (occ.holder === 'other' && (occ.elig > 0 || occ.swSeen > 0 || occ.gSeen > 0));   // new owner data, or someone else on this phone
@@ -1134,8 +1180,8 @@
       if (holder === 'owner' && occ.verified && session.state === 'in') { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; row.enrolled = true; trimOwner(); }
       if (holder === 'other') { bg.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
       if (model) { const fd = famDist(f, occ.id); if (fd) { row.fam = fd.d; row.famThr = fd.thr; } row.hs = score(model, f); occ.hsHist.push({ t: row.wall, s: row.hs }); if (occ.hsHist.length > 60) occ.hsHist.shift(); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); fire('exHold', occ.hold); }
-      if (occ.verified && !occ.snap && occ.snapWin.length < SNAP_WIN) { occ.snapWin.push(f); if (occ.snapWin.length === SNAP_WIN) buildSnapshot(occ); }
-      else if (occ.snap) { row.cs = score(occ.snap, f); occ.csHist.push(row.cs); if (occ.csHist.length > 60) occ.csHist.shift(); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
+      if (holder === 'owner' && session.state === 'in' && ref && !ref.snap && !ref.fitting && ref.win.length < SNAP_WIN) { ref.win.push(f); if (ref.win.length === SNAP_WIN) buildRef(ref); }
+      else if (holder === 'owner' && ref && ref.snap) { row.cs = score(ref.snap, f); occ.csHist.push(row.cs); if (occ.csHist.length > 60) occ.csHist.shift(); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
       sessionStep('hold');
     }
@@ -1216,15 +1262,6 @@
     owner = owner.slice(-MAX_ENROL); DB.deleteWins(r => r.kind === 'owner' && r.t < cut);
   }
   let snapBusy = 0;   // reference models being fitted (the harness waits for them: it runs faster than real time)
-  async function buildSnapshot(o) {
-    if (bg.length < 20) { status('Snapshot needs background windows (Load background).'); return; }
-    snapBusy++;
-    try {
-      const pos = o.snapWin, snap = await runJob('snap', { pos, neg: sample(bg.map(r => r.f), M.MAX_NEG, rng(o.start)) });
-      if (o.snapWin === pos && o.verified) { o.snap = snap; if (o === occ) render(); }   // not if the reference was reset meanwhile
-    } catch (err) { status('Snapshot failed: ' + err.message); }
-    finally { snapBusy--; }
-  }
 
   // ---------- swipe and scroll expert: detector + features in their own worker, per-person model as for holding ----------
   const N_SWIPE = 264, MIN_SWIPES = 15, MAX_SWIPES = 6000;
@@ -1605,11 +1642,11 @@
     document.getElementById('moeRate').textContent = running ? (measuring ? 'starting' : rateHz + '/s') : 'off';
     const walking = ctx === 'walk_held' || ctx === 'walk_swing', inHand = !!occ && !walking && ctx !== 'surface' && ctx !== 'none';
     document.getElementById('moeCtx').textContent = running ? (CTX_NAME[ctx] || '–') : '–';
-    const routes = !running || !occ ? [] : walking ? (ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(occ.snap ? ['continuity'] : []), ...(swipeModels ? ['swipes'] : [])] : [];
+    const routes = !running || !occ ? [] : walking ? (ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(ref && ref.snap ? ['continuity'] : []), ...(swipeModels ? ['swipes'] : [])] : [];
     document.getElementById('moeRoute').textContent = running ? 'routes to: ' + (routes.length ? routes.join(' · ') : 'none (' + (!occ ? 'not in hand' : walking ? 'arm swinging' : 'moving') + ')') : '';
     const ex = [
       ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC + ' pickups' : occ && occ.n ? occ.n + ' windows' : 'ready'],
-      ['exCont', !!(occ && occ.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, occ && occ.verified ? (occ.snap ? (occ.cn ? occ.cn + ' windows' : 'ready') : 'snap ' + occ.snapWin.length + '/' + SNAP_WIN) : 'after unlock'],
+      ['exCont', !!(occ && ref && ref.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, ref ? (ref.snap ? (occ && occ.cn ? occ.cn + ' windows' : 'ready') : 'ref ' + ref.win.length + '/' + SNAP_WIN) : 'after unlock'],
       ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : (occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching') + (SWIPE_VOTES ? '' : ' · no vote')],
       ['exWalk', !!gaitModel, routes.includes('walking'), occ ? occ.gait : null, !bgWalk.length ? 'no data' : !gaitModel ? Math.min(ownerWalk.length, MIN_WIN) + '/' + MIN_WIN : occ && occ.gSeen ? occ.gSeen + ' windows' : 'ready'],
     ];
@@ -1638,7 +1675,7 @@
     const prior = chain && occ && occ.chain === chain.id ? occ.carry || 0 : 0;
     let ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
     if (ch != null && !(model && model.nDays >= IMPOSTOR_DAYS)) ch = Math.max(ch, -DECIDE + 0.01);   // too few enrolment days: no Impostor verdict
-    const sIn = !!occ && session.state === 'in', sChk = !!occ && session.state === 'check';
+    const sIn = !!occ && session.state === 'in', sChk = !!occ && session.state === 'check', sPend = !!occ && session.state === 'out' && !occ.pickDone && holder === 'owner';
     lastVerdict = { ch, cur, prior };
     // time to identify: seconds from the pickup to this pickup's first Hello or Impostor
     if (occ && model && ch != null && occ.idAt == null && Math.abs(ch) >= DECIDE) { occ.idAt = nowMs(); occ.idVerdict = ch > 0 ? 'Hello' : 'Impostor'; }
@@ -1649,6 +1686,7 @@
     if (!running) title = userName ? 'Signed in as ' + userName : 'Tap Start';
     else if (sIn) { title = 'Hello, ' + who; col = '#2E8B57'; }
     else if (sChk) { title = 'Checking it is still you…'; col = '#B7791F'; }
+    else if (sPend) { title = 'Checking who this is…'; col = '#B7791F'; }
     else if (!model) title = 'Learning you, ' + who;
     else if (!occ) title = 'Pick the phone up, ' + who;
     else if (ch != null && ch <= -DECIDE) { title = 'Locked: this does not look like you'; col = '#C8462B'; }
@@ -1657,20 +1695,22 @@
     const votesText = 'Votes: continuity ' + voteWord[sv.cont || 'abstain'] + ', holding ' + voteWord[sv.hold || 'unsure'] + (gaitModel ? ', walking ' + voteWord[sv.walk || 'unsure'] : '') + '.';
     ui.verdict.textContent = title; ui.banner.style.background = col;
     ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.')
-      : sIn ? 'Signed in by Strong unlock until you put it down. ' + votesText
-      : sChk ? 'Something changed. ' + votesText + ' Signing out in ' + Math.max(0, Math.ceil(CHECK_S - (nowMs() - session.lastFor) / 1000)) + ' s unless an expert confirms you.'
+      : sIn ? (occ.verified ? 'Signed in by Strong unlock' : 'Recognised by ' + session.by) + ' until you put it down. ' + votesText
+      : sPend ? 'Your models are judging this pickup. ' + votesText + ' Strong unlock needed in ' + Math.max(0, Math.ceil(PICKUP_S - dataS(occ.startI))) + ' s unless one of them recognises you.'
+      : sChk ? 'Something changed. ' + votesText + ' Signing out in ' + Math.max(0, Math.ceil(CHECK_S - dataS(session.lastForI))) + ' s unless an expert confirms you.'
       : !occ ? (session.why ? 'Signed out: ' + session.why + '.' : 'Strong unlock signs you in.')
       : 'Tap Strong unlock to sign in.' + (session.why ? ' Signed out: ' + session.why + '.' : '') + ' Motion alone: ' +
         (ch == null ? 'no view yet' : (ch >= DECIDE ? 'looks like you' : ch <= -DECIDE ? 'does not look like you' : 'not sure') + ' (' + fmt(ch) + ')') + '.' + timing;
-    renderMoE(ch, sIn ? 'Hello' : sChk ? 'Checking' : occ && model ? 'Locked' : null);
+    renderMoE(ch, sIn ? 'Hello' : sChk || sPend ? 'Checking' : occ && model ? 'Locked' : null);
     renderReader(title);
     const ns = nextStep();
     ui.nextTitle.textContent = ns.title;
     ui.nextSub.textContent = (ns.progText ? ns.progText + '. ' : '') + (ns.sub || '');
     ui.nextProg.hidden = ns.prog == null; if (ns.prog != null) ui.nextBar.style.width = Math.round(100 * ns.prog) + '%';
     ui.nextBtn.hidden = !ns.btn; if (ns.btn) { ui.nextBtn.textContent = ns.btn[0]; nextAction = ns.btn[1]; }
-    const nOcc = groupOcc(owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
+    const mat = maturity(), nOcc = groupOcc(owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
     ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
+      ck(mat.days >= IMPOSTOR_DAYS, 'Maturity ' + mat.days + 'd · ' + mat.angles + ' angles' + (mat.judged ? ' · ' + mat.rec + '/' + mat.judged + ' recognised' : '')) +
       ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (!model ? '' : model.nOcc >= 8 && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : ' · est. error after 8 pickups')) +
       ck(speedTier().name !== 'careful', 'Speed ~' + speedTier().secs + ' s') +
       (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '') +
@@ -1686,10 +1726,10 @@
     ui.rDays.textContent = new Set(owner.map(x => new Date(x.t).toDateString())).size;
     ui.rModel.textContent = training ? 'training' : model ? (model.eer4 != null ? (100 * model.eer4).toFixed(0) + '% EER' : 'trained') : 'none';
     const hSub = !model ? 'Needs: ' + readyToTrain().why.join(', ') : occ && occ.n ? occ.n + ' window(s) in hand this pickup, mean score ' + (occ.sum / occ.n).toFixed(2) : 'Waits for 5 s in hand';
-    const cSub = !occ || !occ.verified ? 'Starts after a strong unlock; ends at put-down' : !occ.snap ? 'Snapshot ' + occ.snapWin.length + ' of ' + SNAP_WIN + ' windows' : occ.cont == null ? (model && model.ccalib ? 'Snapshot ready' : 'Snapshot ready, uncalibrated until trained') : occ.cn + ' window(s) against the snapshot';
+    const cSub = !occ || !ref ? 'Starts after a strong unlock; the reference is kept 10 min across put-downs' : !ref.snap ? 'Reference ' + ref.win.length + ' of ' + SNAP_WIN + ' windows' : occ.cont == null ? (model && model.ccalib ? 'Snapshot ready' : 'Snapshot ready, uncalibrated until trained') : occ.cn + ' window(s) against the snapshot';
     ui.experts.innerHTML =
       expertCard('Holding (grip, tilt, tremor)', occ ? occ.hold : null, hSub, !model) +
-      expertCard('Continuity since unlock', occ ? occ.cont : null, cSub, !(occ && occ.snap)) +
+      expertCard('Continuity since unlock', occ ? occ.cont : null, cSub, !(occ && ref && ref.snap)) +
       expertCard('This pickup, fused', occ ? occ.fused : null, 'Holding and continuity, correlation ' + ((model && model.rho != null ? model.rho : DEFAULT_RHO).toFixed(2)) + ' removed', !occ || occ.fused == null) +
       expertCard('Walking (gait)', occ ? occ.gait : null, !bgWalk.length ? 'Load the walking background file (Setup) to turn this on'
         : !gaitModel ? 'Learning: ' + ownerWalk.length + ' of ' + MIN_WIN + ' walking windows from confirmed pickups (' + groupOcc(ownerWalk).length + ' of ' + MIN_OCC + ' pickups)'
@@ -1707,7 +1747,7 @@
       (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
       (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; holding windows matched to the background (' + (bgNoiseRef ? 'its own level' : 'H-MOG level') + ') by adding accel ' + noiseFor(bgNoiseRef || NOISE_REF).slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + noiseFor(bgNoiseRef || NOISE_REF).slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = 'Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
+    ui.dataDiag.textContent = maturityText(mat) + ' Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (model ? ' (model calibrated by leaving out a ' + (model.cvBy || 'pickup') + (model.nDays >= IMPOSTOR_DAYS ? '' : '; Impostor verdicts start at ' + IMPOSTOR_DAYS + ' enrolled days') + ')' : '') + '. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     const local = bg.filter(r => r.src === 'this phone').length;
@@ -1804,6 +1844,10 @@
   ui.bg.addEventListener('click', () => ui.bgFile.click());
   ui.bgFile.addEventListener('change', () => { importFiles([...ui.bgFile.files]).catch(err => status('Import failed: ' + err.message)); ui.bgFile.value = ''; });
   ui.train.addEventListener('click', () => train(true));
+  const policyBtn = document.getElementById('policyBtn');
+  const policyShow = () => { policyBtn.textContent = 'After a put-down: ' + (policy === 'models' ? 'models decide' : 'Strong unlock every pickup'); };
+  policyBtn.addEventListener('click', () => { policy = policy === 'models' ? 'unlock' : 'models'; DB.set('policy', policy); policyShow();
+    status(policy === 'models' ? 'After a put-down your models judge each pickup and sign you in when they recognise you (within 12 h of a Strong unlock).' : 'Every pickup now needs a Strong unlock.'); });
   ui.winCsv.addEventListener('click', saveWindows);
   ui.smpCsv.addEventListener('click', saveSamples);
   document.getElementById('m100CsvBtn').addEventListener('click', saveMotion100);
@@ -1830,7 +1874,8 @@
   (async () => {
     ui.ver.textContent = 'v' + VERSION;
     try {
-      const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef')]);
+      const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr, pol] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef'), DB.get('policy')]);
+      policy = pol === 'unlock' ? 'unlock' : 'models'; policyShow();
       bgNoiseRef = bnr || null; swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
       if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
@@ -1867,12 +1912,13 @@
     ccalib() { return model ? model.ccalib : null; },
     diag() { render(); return ui.diag.textContent + ' | ' + ui.status.textContent + ' | bgNoiseRef ' + JSON.stringify(bgNoiseRef); },
     verify() { sessionStart(); },
+    policy(p) { policy = p; },
     sess() { return { state: session.state, why: session.why, votes: session.votes, log: sessLog.slice(-50) }; },
     async importUrl(url, name) { const t = await (await fetch(url)).text(); await importFiles([new File([t], name)]); },
     state() {
       render();
       return { ...lastVerdict, occ: occ ? occ.id : null, ctx, model: !!model, training, nOwner: owner.length, nOcc: groupOcc(owner).length,
-        sess: session.state, busy: snapBusy > 0, hold: occ ? occ.hold : null, cont: occ ? occ.cont : null, gait: occ ? occ.gait : null, carry: occ ? occ.carry : null,
+        sess: session.state, pend: !!occ && session.state === 'out' && !occ.pickDone, busy: snapBusy > 0, hold: occ ? occ.hold : null, cont: occ ? occ.cont : null, gait: occ ? occ.gait : null, carry: occ ? occ.carry : null,
         elig: occ ? occ.elig : 0, n: occ ? occ.n : 0, bg: bg.length, rest: calib.restS.length, running, measuring };
     },
   };
