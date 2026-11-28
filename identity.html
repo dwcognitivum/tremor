@@ -258,7 +258,7 @@
 
 <script>
 (() => {
-  const VERSION = 30;
+  const VERSION = 31;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -632,8 +632,17 @@
     // and the calibration overconfident: the red-team harness (ijepa redteam_*) had owners called Impostor in 69% of their
     // pickups on other days with 12 enrolment pickups. One day only: leave one pickup out, and no Impostor verdict (render).
     const dayOf = t => Math.floor(t / 864e5);
+    // enrolment variety (ijepa sitting_enrol.py: error across activities roughly halves from 2 to 8 enrolled sessions): each
+    // pickup gives at most PER_OCC windows, evenly spread over it, so one long pickup cannot outweigh many short ones
+    const PER_OCC = 16;
+    function spread(owner, cap) {
+      const by = new Map(); for (const x of owner) { if (!by.has(x.occ)) by.set(x.occ, []); by.get(x.occ).push(x); }
+      const out = []; for (const g of by.values()) { if (g.length <= cap) out.push(...g); else for (let i = 0; i < cap; i++) out.push(g[Math.floor((i + 0.5) * g.length / cap)]); }
+      return out;
+    }
     function trainAll(owner, bg, prev, progress, opts) {
       opts = opts || {};
+      owner = spread(owner, opts.perOcc || PER_OCC);
       const cvNeg = opts.cvNeg || CV_NEG, maxNeg = opts.maxNeg || MAX_NEG, cont = opts.cont !== false;
       const t0 = Date.now(), r = rng(7), occs = groupOcc(owner).sort((a, b) => b.t - a.t).slice(0, opts.maxCvOcc || MAX_CV_OCC);
       const warm = prev && prev.w ? prev : null;
@@ -1119,7 +1128,7 @@
 
   // ---------- swipe and scroll expert: detector + features in their own worker, per-person model as for holding ----------
   const N_SWIPE = 264, MIN_SWIPES = 15, MAX_SWIPES = 6000;
-  const SWIPE_TRAIN = { cont: false, cvNeg: 800, maxNeg: 2000, maxCvOcc: 8 };   // 264 features: smaller samples keep training to seconds
+  const SWIPE_TRAIN = { cont: false, cvNeg: 800, maxNeg: 2000, maxCvOcc: 8, perOcc: 60 };   // 264 features: smaller samples keep training to seconds
   let swipeVerifier = null, swipeModels = null, swModel = null, ownerSw = [], bgSw = [], swWorker = null, swWorkerOk = true, grid100T = null, swChunk = [], swIdx = 0;
   // runs in the swipe worker: 100 Hz samples in, detected swipes (onset index + 264 features) out
   function swipeWorkerMain() {
@@ -1393,7 +1402,8 @@
     // training runs in the background and shows in the pill; the card stays on what the person should do now
     if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, use it normally for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
       : { title: heldS >= 30 ? 'Done: put the phone down' : 'They use it normally…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s in hand' };
-    if (!occ) return model && enrolledOcc() >= MIN_OCC ? { title: 'Pick the phone up and use it', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' }
+    if (!occ) return model && enrolledOcc() >= MIN_OCC ? { title: 'Pick the phone up and use it', sub: 'It will tell you whether it is you. Tap Strong unlock first if you want this pickup to teach it more.' +
+        ((model.nDays || 1) < 4 ? ' It learns you faster from Strong unlocks in different situations (sofa, desk, standing) and on different days: ' + (model.nDays || 1) + ' of 4 days so far.' : '') }
       : groupOcc(owner).length >= MIN_OCC && !rd.ok ? { title: 'Pick the phone up and hold it steadily', sub: 'Then tap Strong unlock. Before it can learn you it still needs ' + rd.why.join(', ') + '. Only steady in-hand seconds after a Strong unlock count.',
           prog: Math.min(1, owner.length / MIN_WIN), progText: owner.length + ' of ' + MIN_WIN + ' still windows' }
       : { title: 'Pick the phone up', sub: 'Then tap Strong unlock. Confirmed pickups so far: ' + groupOcc(owner).length + ' of ' + MIN_OCC + '.' };
