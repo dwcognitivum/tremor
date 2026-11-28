@@ -258,7 +258,7 @@
 
 <script>
 (() => {
-  const VERSION = 33;
+  const VERSION = 34;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -271,6 +271,12 @@
   // owner's phone accepted vs 29% once matched). Every sample that goes into a holding or walking window gets white noise
   // that brings this phone's own noise floor, measured at rest, up to the background's level, per axis.
   const NOISE_REF = [0.026, 0.027, 0.036, 0.0078, 0.0066, 0.0050];   // accel m/s^2, gyro rad/s, per second of 50 Hz data
+  // v34: a holding background may state its own noise level (noise_ref; the Oxford one, many modern phones, states 0: nothing
+  // is added). Against H-MOG the owner's iPhone stayed separable as a device even after noise matching (AUC 0.9992, d' 4.1
+  // against a best H-MOG person's 2.3; accel-gyro coupling features outside all 100 people); against Oxford the same windows
+  // look like any other person (AUC 0.77, no feature outside the population). Noise is now added per window and per expert:
+  // holding to the holding background's level, walking to H-MOG's (the walking background is still H-MOG).
+  let bgNoiseRef = null;   // null: the default above (an H-MOG background)
   const FEAT_V = 'noise1';   // enrolment made before noise matching does not fit the new windows
   // contexts the holding expert scores: held at an angle. Not 'flat' (within 18 deg of level): a phone on a pillow on the lap
   // read as flat and drifted its pickup to -5.7 (v31); seated H-MOG holding is that flat ~1% of the time (median person),
@@ -706,9 +712,9 @@
     famCache = { model, n: owner.length, ref, z, d2, thr: loo.length ? loo[Math.floor(0.95 * (loo.length - 1))] : null };
     return famCache;
   }
-  function famDist(f) {
+  function famDist(f, skipOcc) {   // skipOcc: the pickup the window is from (its own enrolled windows would give 0)
     const R = famRef(); if (!R) return null;
-    const zf = R.z(f); let m = Infinity; for (const q of R.ref) m = Math.min(m, R.d2(zf, q.z)); return { d: Math.sqrt(m), thr: R.thr };
+    const zf = R.z(f); let m = Infinity; for (const q of R.ref) if (q.occ !== skipOcc) m = Math.min(m, R.d2(zf, q.z)); return Number.isFinite(m) ? { d: Math.sqrt(m), thr: R.thr } : null;
   }
 
   // training jobs go to a Web Worker built from mathsLib's own source; the main thread is the fallback
@@ -853,9 +859,11 @@
     if (noiseAdd) return noiseAdd;
     const ns = calib.noiseS || [], med = k => { const a = ns.map(r => r[k]).sort((p, q) => p - q); return a[Math.floor(a.length / 2)]; };
     const own = hNoise || NOISE_REF.map((_, k) => ns.length >= REST_MIN_S ? med(k) * (k < 3 ? calib.gain : 1) : 0);
-    noiseAdd = { own, add: NOISE_REF.map((r, k) => Math.sqrt(Math.max(0, r * r - own[k] * own[k]))), n: ns.length };
+    noiseAdd = { own, n: ns.length };
     return noiseAdd;
   }
+  const noiseFor = ref => { const own = noiseLevels().own; return ref.map((r, k) => Math.sqrt(Math.max(0, r * r - own[k] * own[k]))); };
+  const withNoise = (ch, ref) => { const add = noiseFor(ref); return add.some(v => v > 0) ? ch.map((c, k) => c.map(v => v + add[k] * gauss())) : ch; };
   function gauss() {   // Box-Muller, the spare value kept
     if (spareN !== null) { const v = spareN; spareN = null; return v; }
     let u = 0; while (u === 0) u = Math.random();
@@ -869,11 +877,10 @@
     ctxSample(c, hasLin ? raw.slice(6, 9) : null);
     if (++tickN % TICK === 0) ctxTick();
     const i = sampleIdx++;
-    const na = noiseLevels().add, cw = c.map((v, k) => v + na[k] * gauss());   // windows get the matched noise; the gate does not
-    samples.push([i, t, ...c, ctx, ...cw]);
+    samples.push([i, t, ...c, ctx]);
     if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
     if (!segBuf) { segBuf = { i0: i, ch: [[], [], [], [], [], []] }; ctxBuf = []; }
-    for (let k = 0; k < 6; k++) segBuf.ch[k].push(cw[k]);
+    for (let k = 0; k < 6; k++) segBuf.ch[k].push(c[k]);
     ctxBuf.push(ctx);
     if (segBuf.ch[0].length === WIN) {   // 5.12 s windows every 2.56 s (50% overlap): keep the second half as the next window's start
       const w = { i0: segBuf.i0, ch: segBuf.ch.map(c => c.slice()) }, cx = ctxBuf.slice();
@@ -1063,7 +1070,7 @@
     const counts = {}; for (const c of cx) counts[c] = (counts[c] || 0) + 1;
     const major = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
     const elig = cx.filter(c => ELIGIBLE.has(c)).length / cx.length >= ELIGIBLE_FRAC && !counts.surface && calib.restS.length >= REST_MIN_S;
-    const f = FEAT.features(w.ch);
+    const f = FEAT.features(withNoise(w.ch, bgNoiseRef || NOISE_REF));   // holding features, noise matched to the holding background
     const row = { i0: w.i0, t, wall: nowMs(), occ: occ ? occ.id : '', chain: occ ? occ.chain : '', ctx: major, elig, holder, person: personCode(),
       verified: !!(occ && occ.verified), enrolled: false, hs: null, cs: null, f };
     if (occ && major !== 'surface') occ.held += HOP / FS;
@@ -1072,7 +1079,7 @@
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
       if (holder === 'owner' && occ.verified) { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; row.enrolled = true; trimOwner(); }
       if (holder === 'other') { bg.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
-      if (model) { const fd = famDist(f); if (fd) { row.fam = fd.d; row.famThr = fd.thr; } row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); fire('exHold', occ.hold); }
+      if (model) { const fd = famDist(f, occ.id); if (fd) { row.fam = fd.d; row.famThr = fd.thr; } row.hs = score(model, f); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); fire('exHold', occ.hold); }
       if (occ.verified && !occ.snap && occ.snapWin.length < SNAP_WIN) { occ.snapWin.push(f); if (occ.snapWin.length === SNAP_WIN) buildSnapshot(occ); }
       else if (occ.snap) { row.cs = score(occ.snap, f); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
@@ -1082,6 +1089,7 @@
     row.walk = walkElig;
     if (occ && walkElig) {
       occ.person = personCode(); occ.holder = holder; occ.gSeen++;
+      const f = bgNoiseRef ? FEAT.features(withNoise(w.ch, NOISE_REF)) : row.f;   // walking features: matched to the H-MOG walking background
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
       if (holder === 'owner' && occ.verified) {
         ownerWalk.push(rec); DB.addWins([{ kind: 'owner_walk', ...rec }]); occ.gEnrolled++; row.enrolled = true;
@@ -1326,7 +1334,7 @@
 
   // ---------- background import ----------
   async function importFiles(files) {
-    let added = 0;
+    let added = 0, note = '';
     for (const file of files) {
       const text = await file.text();
       const rows = [];
@@ -1343,6 +1351,19 @@
         const nf = kind === 'bg_swipe' ? N_SWIPE : FEAT.N;
         if (!kind || j.n_features !== nf) { status(file.name + ': not a background or swipe-model file for this page.'); continue; }
         const all = new Float32Array(unb64(j.f).buffer);
+        if (kind === 'bg') {   // holding backgrounds are not mixed: one from another source replaces the loaded one
+          const src = j.source || file.name, ref = Array.isArray(j.noise_ref) && j.noise_ref.length === 6 ? j.noise_ref.map(Number) : null;
+          const newRef = JSON.stringify(ref) !== JSON.stringify(bgNoiseRef);
+          if (newRef || bg.some(r => r.src !== 'this phone' && r.src !== src)) {
+            await DB.deleteWins(r => r.kind === 'bg' && (newRef || r.src !== 'this phone')); bg = newRef ? [] : bg.filter(r => r.src === 'this phone');
+            model = null; await DB.set('model', null);
+            if (newRef) {   // windows made with the other noise level no longer fit: the holding enrolment starts again
+              const had = owner.length; await DB.deleteWins(r => r.kind === 'owner'); owner = [];
+              bgNoiseRef = ref; await DB.set('bgNoiseRef', ref);
+              if (had) note = ' This background has its own noise level, so the holding enrolment was reset: do 3 pickups with Strong unlock again.';
+            }
+          }
+        }
         for (let i = 0; i < j.person.length; i++) rows.push({ kind, src: j.source || file.name, person: String(j.person[i]), occ: String(j.occ[i]), t: 0, f: all.slice(i * nf, (i + 1) * nf) });
       } else {   // a windows CSV saved by this page on any phone: held windows of anyone but this phone's owner
         const lines = text.trim().split(/\r?\n/), head = lines[0].split(','), col = n => head.indexOf(n), f0 = col('f0');
@@ -1356,7 +1377,7 @@
       }
       await DB.addWins(rows); for (const r of rows) ({ bg, bg_swipe: bgSw, bg_walk: bgWalk })[r.kind].push(r); added += rows.length;
     }
-    if (added) status('Background: added ' + added + ' windows or swipes.'); render();
+    if (added) status('Background: added ' + added + ' windows or swipes.' + note); render();
   }
 
   // ---------- guided test: you, someone else three times, you again; verdicts recorded per pickup ----------
@@ -1612,7 +1633,7 @@
       ', accel gain ' + calib.gain.toFixed(4) + ', gyro bias ' + calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (calib.accelSign > 0 ? '+' : '−') +
       ', gyro axes x=' + 'αβγ'[calib.gmap[0]] + ' y=' + 'αβγ'[calib.gmap[1]] + ' z=' + 'αβγ'[calib.gmap[2]] + (calib.gsign < 0 ? ' (negated)' : '') +
       (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
-      (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; matched to the background by adding accel ' + nl.add.slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + nl.add.slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
+      (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; holding windows matched to the background (' + (bgNoiseRef ? 'its own level' : 'H-MOG level') + ') by adding accel ' + noiseFor(bgNoiseRef || NOISE_REF).slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + noiseFor(bgNoiseRef || NOISE_REF).slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
     ui.dataDiag.textContent = 'Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (model ? ' (model calibrated by leaving out a ' + (model.cvBy || 'pickup') + (model.nDays >= 2 ? '' : '; Impostor verdicts start with a second day') + ')' : '') + '. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
@@ -1657,8 +1678,8 @@
     download('identity_v' + VERSION + '_motion100_' + stamp() + '.csv', ['t_s,ax,ay,az,gx,gy,gz,context,reading,touching', ...rows]);
   }
   function saveSamples() {
-    download('identity_v' + VERSION + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context,win_ax,win_ay,win_az,win_gx,win_gy,win_gz',
-      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], ...s.slice(9, 15).map(v => v.toPrecision(7))].join(','))]);
+    download('identity_v' + VERSION + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context',
+      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8]].join(','))]);
   }
   function saveOccasions() {
     download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr,first_verdict,seconds_to_first_verdict',
@@ -1737,8 +1758,8 @@
   (async () => {
     ui.ver.textContent = 'v' + VERSION;
     try {
-      const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier')]);
-      swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
+      const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef')]);
+      bgNoiseRef = bnr || null; swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
       if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
       cred = cr || null; model = m || null; history = h || [];
@@ -1770,6 +1791,8 @@
   if (HARNESS) window.__H = {
     feed(evs) { for (const e of evs) { hClock = e.wall; onMotion(e); } },   // e: {wall, timeStamp, accelerationIncludingGravity, rotationRate, acceleration}
     noise(sd6) { hNoise = sd6; noiseAdd = null; },
+    wins() { return winLog.filter(r => r.elig).map(r => ({ t: r.t, occ: r.occ, hs: r.hs, enrolled: r.enrolled, f: Array.from(r.f) })); },
+    diag() { render(); return ui.diag.textContent + ' | ' + ui.status.textContent + ' | bgNoiseRef ' + JSON.stringify(bgNoiseRef); },
     verify() { if (!occ) startOccasion(nowMs()); occ.verified = true; occ.snapWin = []; occ.snap = null; occ.csum = 0; occ.cn = 0; occ.cont = null; },
     async importUrl(url, name) { const t = await (await fetch(url)).text(); await importFiles([new File([t], name)]); },
     state() {
