@@ -257,7 +257,7 @@
 
 <script>
 (() => {
-  const VERSION = 26;
+  const VERSION = 27;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -722,6 +722,11 @@
   const GMAP_DEFAULT = IOS ? [0, 1, 2] : [1, 2, 0];
   let calib = { restS: [], noiseS: [], gain: 1, bias: [0, 0, 0], accelSign: IOS ? -1 : 1, gmap: GMAP_DEFAULT, gsign: 1 };   // restS: [|g|, gx, gy, gz] per rest second
   let cred = null, model = null, owner = [], bg = [];   // owner / bg: windows {person, occ, t, f}
+  // red-team harness (ijepa/redteam_*.py + scratch driver): with ?harness in the URL the page's clock and motion input are
+  // driven by window.__H, so simulated pickups run through this exact code faster than real time. Off in normal use.
+  const HARNESS = /[?&]harness\b/.test(location.search);
+  let hClock = null, lastVerdict = { ch: null, cur: null, prior: 0 };
+  function nowMs() { return hClock !== null ? hClock : Date.now(); }
   let holder = 'owner';
   let running = false, measuring = false, intervals = [], lastEvT = null, gotEvents = false, noEventTimer = null, wakeLock = null, rateHz = 0;
   let prev = null, gridT = null, sampleIdx = 0, segBuf = null, ctxBuf = null;
@@ -785,11 +790,11 @@
   }
 
   // this phone's noise per axis (median over rest seconds, calibrated units); none measured yet: taken as 0 (full reference)
-  let noiseAdd = null, spareN = null;
+  let noiseAdd = null, spareN = null, hNoise = null;   // hNoise: the harness states the noise floor of its held motion
   function noiseLevels() {
     if (noiseAdd) return noiseAdd;
     const ns = calib.noiseS || [], med = k => { const a = ns.map(r => r[k]).sort((p, q) => p - q); return a[Math.floor(a.length / 2)]; };
-    const own = NOISE_REF.map((_, k) => ns.length >= REST_MIN_S ? med(k) * (k < 3 ? calib.gain : 1) : 0);
+    const own = hNoise || NOISE_REF.map((_, k) => ns.length >= REST_MIN_S ? med(k) * (k < 3 ? calib.gain : 1) : 0);
     noiseAdd = { own, add: NOISE_REF.map((r, k) => Math.sqrt(Math.max(0, r * r - own[k] * own[k]))), n: ns.length };
     return noiseAdd;
   }
@@ -946,7 +951,7 @@
   // ---------- pickups (occasions) and evidence chains ----------
   function ctxTick() {
     ctx = ctxClassify();
-    const wall = Date.now();
+    const wall = nowMs();
     if (ctx === 'surface') {
       if (surfaceSince === null) surfaceSince = wall;
       if (occ && wall - surfaceSince >= PUTDOWN_S * 1000) endOccasion(surfaceSince);
@@ -956,7 +961,7 @@
     }
     if (tickN % (TICK * 4) === 0) render();
   }
-  function newChain() { chain = { id: 'c' + Date.now(), done: 0, n: 0 }; }
+  function newChain() { chain = { id: 'c' + nowMs(), done: 0, n: 0 }; }
   // a put-down breaks the chain of custody: whoever picks the phone up next is a new question. Earlier pickups' evidence
   // for the owner carries over as a head start of at most CARRY_MAX (~3 to 1, 'owners mostly pick up their own phone'),
   // fading to 0 over the CHAIN_RESET_S gap: before v25 the whole sum carried (+21 after ten quick pickups), so a stranger
@@ -986,7 +991,7 @@
     if (learned) train(false);
   }
   function breakStream(why) {   // lost track of the phone: end the pickup and start the evidence afresh
-    if (occ) endOccasion(Date.now());
+    if (occ) endOccasion(nowMs());
     chain = null; lastPutDown = null; surfaceSince = null;
     if (why) status('Evidence reset: ' + why + '.');
   }
@@ -997,7 +1002,7 @@
     const major = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
     const elig = cx.filter(c => ELIGIBLE.has(c)).length / cx.length >= ELIGIBLE_FRAC && !counts.surface && calib.restS.length >= REST_MIN_S;
     const f = FEAT.features(w.ch);
-    const row = { i0: w.i0, t, wall: Date.now(), occ: occ ? occ.id : '', chain: occ ? occ.chain : '', ctx: major, elig, holder, person: personCode(),
+    const row = { i0: w.i0, t, wall: nowMs(), occ: occ ? occ.id : '', chain: occ ? occ.chain : '', ctx: major, elig, holder, person: personCode(),
       verified: !!(occ && occ.verified), enrolled: false, hs: null, cs: null, f };
     if (occ && major !== 'surface') occ.held += HOP / FS;
     if (occ && elig) {
@@ -1041,7 +1046,7 @@
   //   fastest   a 2.4: 1 window,  ~5 s    (as faster, and the leave-one-out error estimate at 10 s below 5%)
   let tierCache = null, tierAt = 0;
   function speedTier() {
-    if (tierCache && Date.now() - tierAt < 5000) return tierCache;
+    if (tierCache && nowMs() - tierAt < 5000) return tierCache;
     const nOcc = groupOcc(owner).length, days = new Set(owner.map(x => new Date(x.t).toDateString())).size;
     const others = new Set(bg.filter(r => r.src === 'this phone').map(r => r.person)).size;
     const earned = nOcc >= 8 && days >= 2 && others >= 2, best = earned && model && model.eer4 != null && model.nOcc >= 8 && model.eer4 < 0.05;
@@ -1052,7 +1057,7 @@
     tierCache = best ? { a: 2.4, secs: 5, name: 'fastest', next: '' }
       : earned ? { a: 1.7, secs: 7.5, name: 'faster', next: 'fastest once the estimated error is below 5%' + (model && model.eer4 != null ? ' (now ' + (100 * model.eer4).toFixed(0) + '%)' : '') }
       : { a: 1.5, secs: 10, name: 'careful', next: 'faster after ' + need.join(', ') };
-    tierAt = Date.now();
+    tierAt = nowMs();
     return tierCache;
   }
   // experts overlap (same hand, same phone), so correlated evidence is discounted: holding + continuity by their measured
@@ -1148,12 +1153,12 @@
   const swipeLog = [];   // every detection, for the CSV: is the detector firing on plain holding?
   function onSwipe(o, f, d) {
     if (!occ) return;
-    const logRow = { wall: Date.now(), o, occ: occ.id, ctx, reading: rd.open ? 1 : 0, pmax: d.pmax, dur: d.dur, holder, score: null, llr: null };
+    const logRow = { wall: nowMs(), o, occ: occ.id, ctx, reading: rd.open ? 1 : 0, pmax: d.pmax, dur: d.dur, holder, score: null, llr: null };
     swipeLog.push(logRow); if (swipeLog.length > 20000) swipeLog.splice(0, 10000);
     ui.swCsv.disabled = false;
     fire('exSwipe', null);
     occ.swSeen++;
-    const rec = { person: personCode(), occ: occ.id, t: Date.now(), f };
+    const rec = { person: personCode(), occ: occ.id, t: nowMs(), f };
     if (holder === 'owner' && occ.verified) {
       ownerSw.push(rec); DB.addWins([{ kind: 'owner_swipe', ...rec }]); occ.swEnrolled++;
       if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); DB.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
@@ -1237,7 +1242,7 @@
         allowCredentials: [{ type: 'public-key', id: unb64(cred.id) }], userVerification: 'required', timeout: 60000 } });
       const flags = new Uint8Array(a.response.authenticatorData)[32];
       if (!(flags & 4)) { status('The authenticator did not verify the user.'); return; }
-      if (!occ) startOccasion(Date.now());
+      if (!occ) startOccasion(nowMs());
       occ.verified = true; occ.snapWin = []; occ.snap = null; occ.csum = 0; occ.cn = 0; occ.cont = null;
       status(holder === 'owner' ? 'Verified. Held still windows from now until you put the phone down are added to your model.' : 'Verified, but Someone else is selected: nothing is enrolled.');
       render();
@@ -1465,10 +1470,11 @@
     const cur = occ && (occ.n || occ.cn || occ.swn || occ.gn) && occ.fused != null ? occ.fused : null;
     const prior = chain && occ && occ.chain === chain.id ? occ.carry || 0 : 0;
     const ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
+    lastVerdict = { ch, cur, prior };
     // time to identify: seconds from the pickup to this pickup's first Hello or Impostor
-    if (occ && model && ch != null && occ.idAt == null && Math.abs(ch) >= DECIDE) { occ.idAt = Date.now(); occ.idVerdict = ch > 0 ? 'Hello' : 'Impostor'; }
+    if (occ && model && ch != null && occ.idAt == null && Math.abs(ch) >= DECIDE) { occ.idAt = nowMs(); occ.idVerdict = ch > 0 ? 'Hello' : 'Impostor'; }
     const idS = occ && occ.idAt != null ? Math.round((occ.idAt - occ.start) / 1000) : null;
-    const timing = !running || !occ || !model ? '' : idS != null ? ' Identified in ' + idS + ' s.' : ' Checking… ' + Math.round((Date.now() - occ.start) / 1000) + ' s.';
+    const timing = !running || !occ || !model ? '' : idS != null ? ' Identified in ' + idS + ' s.' : ' Checking… ' + Math.round((nowMs() - occ.start) / 1000) + ' s.';
     const who = userName || 'there';
     let title = 'Not sure it is you, ' + who, col = '#5E6B7C';
     if (!running) title = userName ? 'Signed in as ' + userName : 'Tap Start';
@@ -1664,6 +1670,18 @@
     ui.signin.hidden = !!userName;
     renderTable(); render();
   })();
+  if (HARNESS) window.__H = {
+    feed(evs) { for (const e of evs) { hClock = e.wall; onMotion(e); } },   // e: {wall, timeStamp, accelerationIncludingGravity, rotationRate, acceleration}
+    noise(sd6) { hNoise = sd6; noiseAdd = null; },
+    verify() { if (!occ) startOccasion(nowMs()); occ.verified = true; occ.snapWin = []; occ.snap = null; occ.csum = 0; occ.cn = 0; occ.cont = null; },
+    async importUrl(url, name) { const t = await (await fetch(url)).text(); await importFiles([new File([t], name)]); },
+    state() {
+      render();
+      return { ...lastVerdict, occ: occ ? occ.id : null, ctx, model: !!model, training, nOwner: owner.length, nOcc: groupOcc(owner).length,
+        hold: occ ? occ.hold : null, cont: occ ? occ.cont : null, gait: occ ? occ.gait : null, carry: occ ? occ.carry : null,
+        elig: occ ? occ.elig : 0, n: occ ? occ.n : 0, bg: bg.length, rest: calib.restS.length, running, measuring };
+    },
+  };
 })();
 </script>
 </body>
