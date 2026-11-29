@@ -259,7 +259,7 @@
 
 <script>
 (() => {
-  const VERSION = 42;
+  const VERSION = 43;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1750,9 +1750,12 @@
     const odds = v => v >= 0 ? Math.min(9999, Math.exp(v)).toFixed(v > 4.6 ? 0 : 1) + ' to 1 for ' + who : Math.min(9999, Math.exp(-v)).toFixed(-v > 4.6 ? 0 : 1) + ' to 1 against';
     const voteWord = { for: 'for you', against: 'against', unsure: 'not sure', abstain: 'no say' }, sv = session.votes || {};
     const votesText = 'Votes: continuity ' + voteWord[sv.cont || 'abstain'] + ', holding ' + voteWord[sv.hold || 'unsure'] + (gaitModel ? ', walking ' + voteWord[sv.walk || 'unsure'] : '') + '.';
+    // after a Strong unlock the greeting is the unlock's; say what the holding model itself makes of this pickup
+    const holdSays = sv.hold === 'for' ? 'Your holding model recognises you too.' : sv.hold === 'against' ? 'Your holding model does not think this is you.'
+      : !model ? 'You have no holding model yet.' : !occ || !occ.hsHist || !occ.hsHist.length ? 'Your holding model has not judged this pickup yet.' : 'Your holding model is not sure yet.';
     ui.verdict.textContent = title; ui.banner.style.background = col;
     ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.')
-      : sIn ? (occ.verified ? 'Signed in by Strong unlock' : 'Recognised by ' + session.by) + ' until you put it down. ' + votesText
+      : sIn ? (occ.verified ? 'Signed in by your Strong unlock, not by your models. ' + holdSays : 'Recognised by your models, with no Strong unlock: ' + session.by + '.') + ' Lasts until you put it down. ' + votesText
       : sPend ? 'Your models are judging this pickup. ' + votesText + ' Strong unlock needed in ' + Math.max(0, Math.ceil(PICKUP_S - dataS(occ.startI))) + ' s unless one of them recognises you.'
       : sChk ? 'Something changed. ' + votesText + ' Signing out in ' + Math.max(0, Math.ceil(CHECK_S - dataS(session.lastForI))) + ' s unless an expert confirms you.'
       : !occ ? (session.why ? 'Signed out: ' + session.why + '.' : 'Strong unlock signs you in.')
