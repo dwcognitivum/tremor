@@ -259,7 +259,7 @@
 
 <script>
 (() => {
-  const VERSION = 40;
+  const VERSION = 41;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1081,7 +1081,11 @@
     const pending = session.state === 'out' && !occ.pickDone;   // a pickup the models are still judging
     if (session.state === 'out' && !pending) return;
     const now = nowMs(), mean = a => a.reduce((x, y) => x + y, 0) / a.length, refOk = !!(ref && ref.snap);
-    const contStay = kind === 'hold' && refOk && occ.csHist.length >= 2 && mean(occ.csHist.slice(-CONT_K)) > 0;
+    // one continuity rule, on the calibrated evidence when there is a calibration: staying in needs it above 0 (more likely
+    // the same holder than not), signing in needs 10 to 1. (v40 stayed on the raw score > 0, stricter than its own sign-in
+    // rule: it recognised the owner and on the next window dropped the reference it had just used.)
+    const cK = occ.csHist.slice(-CONT_K), cal = model && model.ccalib;
+    const contStay = kind === 'hold' && refOk && cK.length >= 2 && (cal ? llrOf(cal, mean(cK), cK.length) > 0 : mean(cK) > 0);
     const contSign = kind === 'hold' && refOk && occ.csHist.length >= CONT_SIGN_K && !!(model && model.ccalib) &&
       llrB(model.ccalib, mean(occ.csHist.slice(-SIT_WIN)), Math.min(occ.csHist.length, SIT_WIN)) >= DECIDE;
     const contFor = pending ? contSign : contStay;
@@ -1106,7 +1110,7 @@
       } else if (against) { occ.pickDone = true; session.why = 'your models say this is not you'; }
       return;
     }
-    const building = kind === 'hold' && !!ref && !refOk && dataS(ref.startI) < REF_GRACE_S;       // the reference is being taken
+    const building = kind === 'hold' && !!ref && (!refOk || occ.csHist.length < 2) && dataS(ref.startI) < REF_GRACE_S;   // the reference is being taken (or has no two windows to judge by yet)
     const walkBoot = kind === 'walk' && !gaitModel && now - occ.unlockAt < WALK_BOOT_S * 1000;   // no walking model yet: walking after an unlock teaches it
     if (v.cont === 'for' || v.hold === 'for' || v.walk === 'for' || building || walkBoot) {
       session.lastFor = now; session.lastForI = sampleIdx; sessSet('in', '');
