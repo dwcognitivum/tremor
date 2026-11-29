@@ -259,7 +259,7 @@
 
 <script>
 (() => {
-  const VERSION = 41;
+  const VERSION = 42;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -286,7 +286,19 @@
   const ELIGIBLE_FRAC = 0.8;                                  // share of a window's context ticks that must be eligible
   const GAP_END_S = 15;                                       // a pause in motion data longer than this ends the pickup
   const PUTDOWN_S = 2;                                        // on a surface this long ends a pickup
-  const SURFACE_TC = 0.3;                                     // s: fast average used only for the on-a-surface test (put-down seen in ~3-4 s)
+  const SURFACE_TC = 0.3;                                     // s: fast average used only for the on-a-surface test
+  // Stillness on the raw samples, a second and faster way to 'on a surface'. The filtered test above takes ~3 s to settle
+  // after the bump and turn of a put-down (measured 29 Nov 2026 on an iPhone 17 Pro, three table put-downs: 'surface' 2.9-3.6 s
+  // after rest, signed out at ~5 s). Over the last QUIET_S the spread of the gyro (deg/s) and of the acceleration (m/s^2), axes
+  // combined, is there at once: table at most 0.27 and 0.030, the same hand at least 0.83 and 0.054. With PUTDOWN_S unchanged
+  // the sign-out comes ~3 s after rest. Oxford in hand (6000 recordings, 34 h): a put-down wrongly called in 0.38% of
+  // recordings with either test, against 0.32% with the filtered test alone; with 1 s instead of PUTDOWN_S = 2 s: 0.68%.
+  const QUIET_S = 1, QUIET_GYRO = 0.3, QUIET_ACC = 0.04;
+  // After a put-down a new pickup starts on a clear lift (the same spreads above LIFT_GYRO or LIFT_ACC, or the phone turned by
+  // LIFT_TILT degrees from how it lay), else only once it has been off the surface test for LIFT_WAIT_S. On a cushion (29 Nov
+  // 2026, tilted 21 degrees so not 'flat') the phone left 'surface' three times in 15 s for 0.2-1.4 s with spreads up to 0.6
+  // deg/s and 0.09 m/s^2, and each one started a pickup that nobody made; the real lift read 13 deg/s within half a second.
+  const LIFT_GYRO = 3, LIFT_ACC = 0.3, LIFT_TILT = 10, LIFT_WAIT_S = 5;
   const CHAIN_RESET_S = 120;                                  // put down longer than this: evidence starts afresh
   const MIN_OCC = 3, MIN_WIN = 24, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
   const DEFAULT_RHO = 0.7;                                    // holding vs continuity correlation until measured
@@ -801,7 +813,7 @@
   let gyroChk = { sdot: new Float64Array(12), s2: new Float64Array(12), s1: 0, n: 0, f: null }, gyroCorr = null, gyroBest = null;
   // context state
   let grav = null, gravFast = null, ema = null, F = null, stepS = null, tiltBuf = [], lastWalkT = -10, lastSwingT = -10, lastCadence = 0, vehEma = 0, inVehicle = false;
-  let ctx = 'none', tickN = 0, tNow = 0;
+  let ctx = 'none', tickN = 0, tNow = 0, quietBuf = [], quiet = null, restG = null, offSince = null;
   // pickups
   let flatSince = null, occ = null, chain = null, surfaceSince = null, lastPutDown = null, history = [], training = false;
 
@@ -963,11 +975,12 @@
   const sq3 = v => v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
   function ctxReset() {
     F = { lf: chain3(0.3, 4), a412: chain3(4, 12), g412: chain3(4, 12), step: [biquad('hp', 0.5, FS, 0.7071), biquad('lp', 3, FS, 0.7071)] };
-    ema = { lf: 0, g412: 0, a412: 0, lfF: 0, g412F: 0 }; grav = null; gravFast = null; tiltBuf = [];
+    ema = { lf: 0, g412: 0, a412: 0, lfF: 0, g412F: 0 }; grav = null; gravFast = null; tiltBuf = []; quietBuf = [];
     stepS = { p1: 0, p2: 0, t1: 0, lastT: -10, peakEma: 0, times: [] }; lastWalkT = -10; lastSwingT = -10; lastCadence = 0; vehEma = 0; inVehicle = false; ctx = 'none';
   }
   function ctxSample(c, lin) {
     const t = tNow, gv = c.slice(0, 3), gyr = c.slice(3).map(x => x * 180 / Math.PI);   // the rules use deg/s
+    quietBuf.push([gv[0], gv[1], gv[2], gyr[0], gyr[1], gyr[2]]); if (quietBuf.length > QUIET_S * FS) quietBuf.shift();
     if (!grav) { grav = gv.slice(); gravFast = gv.slice(); }
     else for (let i = 0; i < 3; i++) { grav[i] += (gv[i] - grav[i]) * (2 / FS); gravFast[i] += (gv[i] - gravFast[i]) * (10 / FS); }
     const gn = Math.hypot(...gravFast) || G;
@@ -984,6 +997,18 @@
       stepS.lastT = stepS.t1; stepS.times.push(stepS.t1); while (stepS.times.length > 8) stepS.times.shift();
     }
     stepS.p2 = stepS.p1; stepS.p1 = sv; stepS.t1 = t;
+  }
+  function quietStat() {   // spread over the last QUIET_S of raw samples, axes combined: [gyro deg/s, acceleration m/s^2]; null until there is a full span
+    const n = quietBuf.length; if (n < QUIET_S * FS) return null;
+    const v = [0, 0, 0, 0, 0, 0];
+    for (let j = 0; j < 6; j++) { let m = 0, q = 0; for (let i = 0; i < n; i++) { const x = quietBuf[i][j]; m += x; q += x * x; } m /= n; v[j] = Math.max(0, q / n - m * m); }
+    return [Math.sqrt(v[3] + v[4] + v[5]), Math.sqrt(v[0] + v[1] + v[2])];
+  }
+  function lifted() {   // clearly picked up from where it lay (restG)
+    if (quiet && (quiet[0] > LIFT_GYRO || quiet[1] > LIFT_ACC)) return true;
+    if (!restG || !gravFast) return true;
+    const d = restG[0] * gravFast[0] + restG[1] * gravFast[1] + restG[2] * gravFast[2], n = Math.hypot(...restG) * Math.hypot(...gravFast) || 1;
+    return Math.acos(Math.max(-1, Math.min(1, d / n))) * 180 / Math.PI > LIFT_TILT;
   }
   function ctxClassify() {
     const now = tNow, lf = Math.sqrt(ema.lf), tremG = Math.sqrt(ema.g412);
@@ -1006,7 +1031,8 @@
     // hand using the phone reads as a vehicle by that rule. The holding expert is trained on all of that use.
     // on a surface: the fast averages, so the bump of putting it down fades in ~1.5 s (a hand is never this quiet: the
     // steadiest 10% of seated H-MOG holding has ~0.9 deg/s of 4-12 Hz gyro, against the 0.2 limit)
-    if (Math.sqrt(ema.lfF) < SURFACE_LF && Math.sqrt(ema.g412F) < SURFACE_TREMOR) return 'surface';
+    quiet = quietStat();
+    if ((quiet && quiet[0] < QUIET_GYRO && quiet[1] < QUIET_ACC) || (Math.sqrt(ema.lfF) < SURFACE_LF && Math.sqrt(ema.g412F) < SURFACE_TREMOR)) return 'surface';
     if (walking) return swinging ? 'walk_swing' : 'walk_held';
     if (lf > SWING_LF && swing > 5) return 'walk_swing';
     if (lf > HELD_LF_MAX) return 'moving';
@@ -1018,16 +1044,28 @@
   function ctxTick() {
     ctx = ctxClassify();
     const wall = nowMs();
-    if (ctx === 'flat') { if (flatSince === null) flatSince = wall; } else flatSince = null;
+    // resting = lying flat or on a surface. One clock for both: on a lap (29 Nov 2026) the phone flickered between 'flat' and
+    // 'surface' every second or so for 25 s; each change restarted the other rule's clock, so no put-down was ever seen and the
+    // session ended only when CHECK_S ran out.
+    if (ctx === 'flat' || ctx === 'surface') { if (flatSince === null) flatSince = wall; } else flatSince = null;
+    const rested = flatSince !== null && wall - flatSince >= REST_END_S * 1000;
     if (ctx === 'surface') {
       if (surfaceSince === null) surfaceSince = wall;
       if (occ && wall - surfaceSince >= PUTDOWN_S * 1000) endOccasion(surfaceSince);
-    } else if (flatSince !== null && wall - flatSince >= REST_END_S * 1000) {
-      surfaceSince = null;
-      if (occ) endOccasion(flatSince);   // resting on a lap or cushion: not held; whoever lifts it next is a new pickup
+      else if (occ && rested) endOccasion(flatSince);
+      if (!occ && gravFast) restG = gravFast.slice();   // how it lies, followed while it lies still
+      offSince = null;
+    } else if (rested) {
+      surfaceSince = null; offSince = null;
+      if (occ) { endOccasion(flatSince); restG = gravFast ? gravFast.slice() : null; }   // resting on a lap or cushion: not held; whoever lifts it next is a new pickup
+      else if (!restG) restG = gravFast ? gravFast.slice() : null;
+      else if (lifted()) { flatSince = wall; startOccasion(wall); restG = null; }   // lifted, though still held level: a pickup (and the rest clock starts again)
     } else {
       surfaceSince = null;
-      if (!occ) startOccasion(wall);
+      if (!occ) {
+        if (offSince === null) offSince = wall;
+        if (!restG || lifted() || wall - offSince >= LIFT_WAIT_S * 1000) { startOccasion(wall); restG = null; offSince = null; }
+      }
     }
     if (occ && session.state === 'out' && !occ.pickDone && dataS(occ.startI) > PICKUP_S) { occ.pickDone = true; session.why = 'your models were not sure who picked it up'; }
     if (session.state !== 'out' && dataS(session.lastForI) > CHECK_S) sessionEnd('no expert could confirm you for ' + CHECK_S + ' s');
@@ -1099,7 +1137,7 @@
       const l = llrB(mdl.calib, mean(r), r.length);
       return l >= DECIDE ? 'for' : l <= -DECIDE && (mdl.nDays || 1) >= IMPOSTOR_DAYS ? 'against' : 'unsure';
     };
-    const v = { cont: contFor ? 'for' : 'abstain', hold: lt(occ.hsHist, model), walk: lt(occ.gsHist, gaitModel) };
+    const v = { cont: contFor ? 'for' : 'abstain', hold: lt(occ.hsHist, model), walk: WALK_VOTES ? lt(occ.gsHist, gaitModel) : 'unsure' };
     session.votes = v;
     const against = v.hold === 'against' || v.walk === 'against';
     if (pending) {
@@ -1165,7 +1203,7 @@
   }
   function breakStream(why) {   // lost track of the phone: end the pickup and start the evidence afresh
     if (occ) endOccasion(nowMs());
-    chain = null; lastPutDown = null; surfaceSince = null; flatSince = null;
+    chain = null; lastPutDown = null; surfaceSince = null; flatSince = null; restG = null; offSince = null;
     if (why) status('Evidence reset: ' + why + '.');
   }
   const personCode = () => holder === 'owner' ? (ui.ownerCode.value.trim() || 'me') : ('other:' + (ui.otherCode.value.trim() || 'p'));
@@ -1249,8 +1287,14 @@
   // from a pinch: 13 'swipes' in 16 s, no touch) and the swipe model, not noise-matched, scored those as the owner (+4.9,
   // Hello on its own). Back on once the detector is retrained with hard negatives and swipes are noise-matched.
   const SWIPE_VOTES = false;
+  // Walking learns and shows its evidence but does not count, in the verdict or in the session. 29 Nov 2026: one walk on the
+  // tester's iPhone against the H-MOG walking background (one phone model, a lab corridor) separated with d' 10.1, where an
+  // H-MOG person against the rest gives 4.3 (largest 7.0), on turning, the angle of the hold and perhaps the phone: not gait.
+  // A model trained on that would accept anyone walking that way with this phone.
+  const WALK_VOTES = false;
   function fuse(h, c, s, g) {
     if (!SWIPE_VOTES) s = null;
+    if (!WALK_VOTES) g = null;
     if (c != null) c = Math.max(0, c);   // continuity: evidence for the owner only
     let v = null;
     if (h != null && c != null) { const rho = model && model.rho != null ? model.rho : DEFAULT_RHO; v = (h + c) / (1 + Math.max(0, Math.min(0.95, rho))); }
@@ -1826,7 +1870,7 @@
     }
     if (!window.isSecureContext) { status('Not on HTTPS, so the browser will not deliver sensor data.'); return; }
     running = true; measuring = true; intervals = []; lastEvT = null; gotEvents = false; prev = null; segBuf = null; restBlock = [];
-    ctxReset(); occ = null; chain = null; lastPutDown = null; surfaceSince = null; flatSince = null;
+    ctxReset(); occ = null; chain = null; lastPutDown = null; surfaceSince = null; flatSince = null; restG = null; offSince = null;
     window.addEventListener('devicemotion', onMotion);
     ui.start.textContent = 'Stop'; status('Measuring the sample rate.');
     noEventTimer = setTimeout(() => { if (!gotEvents) status('No motion data is arriving. Check HTTPS and motion access.'); }, 3000);
