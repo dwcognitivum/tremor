@@ -240,7 +240,7 @@
     <button class="secondary" id="regBtn">Register passkey</button>
     <button class="secondary" id="bgBtn">Load background</button>
     <button class="secondary" id="trainBtn" disabled>Train now</button>
-    <button class="secondary" id="policyBtn">After a put-down: models decide</button>
+    <button class="secondary" id="policyBtn">After a put-down: Strong unlock every pickup</button>
   </div>
   <input type="file" id="bgFile" accept=".json,.csv,application/json,text/csv" multiple hidden>
   <p class="diag" id="diag"></p>
@@ -254,12 +254,12 @@
 
 <details>
   <summary>How it works</summary>
-  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept for 10 minutes across put-downs and taken again when a long-term model recognises you in a new position. It can speak for you, never against: a new position looks the same as a new person. Evidence: window scores become a log likelihood ratio (+2.3 is 10 to 1 for you, −2.3 is 10 to 1 against) through a calibration fitted on this phone by leaving out a whole day at a time. One window can show at most 1.5, 20 s about 4, a pickup at most 6. Sessions: a Strong unlock signs you in. While you are signed in each expert votes for you, against, or not sure. Any vote for keeps you signed in; a vote against with none for signs you out, and so do 25 s with no vote for, and putting the phone down. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either your models judge each new pickup for up to 27 s and sign you in if one of them votes for you (the holding model on its own needs six windows, about 18 s of still holding), for 12 hours after a Strong unlock; or every pickup needs a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
+  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in; a pickup in which the session comes to doubt who is holding the phone stops teaching the models, and its last four windows are discarded. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept across put-downs for 10 minutes after an expert last spoke for you, and taken again at each Strong unlock and when your holding model signs you in after a put-down. It can speak for you, never against: a new position looks the same as a new person. Evidence: window scores become a figure on a log scale (+2.3 or more counts as a vote for you, −2.3 or less as a vote against) through a calibration that leaves out a whole day of yours at a time (a pickup, while there is one day) and takes the background people as everyone else. It is not the odds against a real person holding your phone: someone recorded the way you are looks more like you than the background people do. One window can show at most 1.5, 20 s about 4, one expert at most 4.2. Sessions: a Strong unlock signs you in. While you are signed in, continuity has the final say: as long as your hold matches the reference you stay signed in. When it stops matching, the page shows checking and your long-term models cannot vouch for you (they are not yet proven against other people on a phone); if the hold does not match again within 25 s you are signed out and need a Strong unlock. A long-term vote against you signs you out at once unless continuity still agrees, and putting the phone down always signs you out. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either every pickup needs a Strong unlock (the default); or, as an experiment, your models judge each new pickup for up to 27 s and sign you in if one of them votes for you (the holding model on its own needs six windows, about 18 s of still holding; the same hold as before the put-down needs three), for 12 hours after a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
 </details>
 
 <script>
 (() => {
-  const VERSION = 45;
+  const VERSION = 46;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1170,12 +1170,15 @@
   //               put-downs); otherwise it abstains: a change of posture scores like a change of person
   //   holding, walking (the long-term models)  FOR at evidence >= +2.3, AGAINST at <= -2.3 once IMPOSTOR_DAYS are enrolled,
   //               judged only on windows since continuity last agreed (or since the pickup)
-  // Signed in: any FOR keeps the session (a long-term FOR without continuity takes a new reference); AGAINST with no FOR
-  // signs out at once; no FOR for CHECK_S seconds of data signs out. A put-down (or resting flat) always signs out.
+  // Signed in (v46): continuity has the final say. Its FOR keeps the session; once the reference no longer agrees the
+  // session is in 'check' and a long-term FOR does not rescue it (it counts only while there is no reference). AGAINST
+  // without a continuity FOR signs out at once; no FOR for CHECK_S seconds of data signs out. A put-down (or resting
+  // flat) always signs out.
   // After a put-down (policy 'models', within ANCHOR_KEEP_S of a Strong unlock): the models judge the new pickup for up to
   // PICKUP_S seconds and sign in on a FOR (continuity then needs CONT_SIGN_K windows and calibrated evidence of 10 to 1),
   // lock on AGAINST, and ask for a Strong unlock when not sure. Policy 'unlock': every pickup needs a Strong unlock.
-  // Only windows of a pickup confirmed by a Strong unlock, while signed in, teach the long-term models.
+  // Only windows of a pickup confirmed by a Strong unlock, while signed in, teach the long-term models, and only until
+  // the session first has reason to doubt the holder (enrolDoubt, v46).
   // Timers count seconds of motion DATA (sampleIdx): Safari pauses motion events while the page scrolls.
   // PICKUP_S 27 (25 to v44): six holding windows end ~18 s after the first still moment, and a pickup starts with movement.
   // Harness, 30 Nov 2026, with the six-window rule (owner same sitting / after a change of activity / strangers of 240):
@@ -1184,7 +1187,7 @@
   const dataS = i => (sampleIdx - i) / FS;
   let session = { state: 'out', lastFor: 0, lastForI: 0, why: '', by: '', anchorAt: 0, votes: {} }, sessLog = [];
   let ref = null;          // the session's reference: { snap, win, startI, fitting }
-  let policy = 'models';   // after a put-down: 'models' decide who picked it up | 'unlock': Strong unlock at every pickup
+  let policy = 'unlock';   // (the default since v46: motion alone has not been shown to keep another person out) after a put-down: 'models' decide who picked it up | 'unlock': Strong unlock at every pickup
   const anchored = () => !!model && session.anchorAt > 0 && nowMs() - session.anchorAt < ANCHOR_KEEP_S * 1000;
   const anchorH2 = () => Math.max(1, Math.round((ANCHOR_KEEP_S * 1000 - (nowMs() - session.anchorAt)) / 3600e3));
   function sessSet(state, why) {
@@ -1211,8 +1214,30 @@
   const outcome = o => o.modelIn ? 'models: ' + o.modelIn + (o.strong ? '; then unlock' : '') : o.strong ? 'unlock' : o.judged ? (o.pickDone ? 'not recognised' : 'too short to judge')
     : o.shadow ? (o.shadowBy ? 'would sign in: ' + o.shadowBy + ' at ' + o.shadowS + ' s' : o.shadowDone ? 'would not sign in' : 'too short to judge') : 'not judged';
   function sessionEnd(why) {
+    if (occ && occ.verified) enrolDoubt();
     sessSet('out', why);
     if (occ) { occ.verified = false; occ.pickDone = true; }
+  }
+  // v46: a pickup that gave the session reason to doubt who holds the phone stops teaching the models. Until v45 someone
+  // who took the phone over inside a Strong-unlocked pickup was learned as the owner while the session stayed signed in,
+  // and again once a long-term model vouched for them (review of 30 Nov 2026). The last ENROL_BACK windows before the
+  // doubt are taken back as well: continuity judges the mean of CONT_K windows, so a change of holder shows a few windows late.
+  const ENROL_BACK = 4;
+  function enrolDoubt() {
+    if (!occ || occ.noEnrol) return;
+    occ.noEnrol = true;
+    const id = occ.id, cuts = {};
+    const drop = (list, kind) => {
+      const mine = list.filter(r => r.occ === id); if (!mine.length) return list;
+      const cut = mine[Math.max(0, mine.length - ENROL_BACK)].t; cuts[kind] = cut;
+      DB.deleteWins(r => r.kind === kind && r.occ === id && r.t >= cut);
+      return list.filter(r => !(r.occ === id && r.t >= cut));
+    };
+    const n0 = owner.length, g0 = ownerWalk.length, s0 = ownerSw.length, since = nowMs() - ENROL_BACK * HOP / FS * 1000;
+    owner = drop(owner, 'owner'); ownerWalk = drop(ownerWalk, 'owner_walk');
+    ownerSw = ownerSw.filter(r => !(r.occ === id && r.t >= since)); if (ownerSw.length < s0) DB.deleteWins(r => r.kind === 'owner_swipe' && r.occ === id && r.t >= since);
+    occ.enrolled -= n0 - owner.length; occ.gEnrolled -= g0 - ownerWalk.length; occ.swEnrolled -= s0 - ownerSw.length;
+    for (const r of winLog) if (r.occ === id && r.enrolled && ((r.elig && cuts.owner != null && r.wall >= cuts.owner) || (r.walk && cuts.owner_walk != null && r.wall >= cuts.owner_walk))) r.enrolled = false;
   }
   function sessionStep(kind) {   // after a scored holding ('hold') or walking ('walk') window
     if (!occ) return;
@@ -1255,11 +1280,17 @@
     }
     const building = kind === 'hold' && !!ref && (!refOk || occ.csHist.length < 2) && dataS(ref.startI) < REF_GRACE_S;   // the reference is being taken (or has no two windows to judge by yet)
     const walkBoot = kind === 'walk' && (!gaitModel || !WALK_VOTES) && now - occ.unlockAt < WALK_BOOT_S * 1000;   // the walking model is still learning (none yet, or no vote): walking after an unlock teaches it
-    if (v.cont === 'for' || v.hold === 'for' || v.walk === 'for' || building || walkBoot) {
+    // v46: continuity has the final say inside a session. Once there is a reference and it no longer agrees, a long-term
+    // model's vote for the holder neither keeps the session nor takes a new reference on them. Until v45 any vote for kept
+    // the session, so the holding model could overrule continuity, and with a background from another source it vouched
+    // for whoever held the phone. Harness, 30 Nov 2026, Oxford background: takeovers signed out 9 of 35 (v45), 28 of 35
+    // with this rule (same-source background 27 and 30); the price is the owner's own change of activity, signed out 13
+    // of 23 against 4 (same-source 15 against 10). A long-term vote still counts while there is no reference to disagree with.
+    const ltFor = (v.hold === 'for' || v.walk === 'for') && !refOk;
+    if (v.cont === 'for' || ltFor || building || walkBoot) {
       session.lastFor = now; session.lastForI = sampleIdx; sessSet('in', '');
-      if (kind === 'hold' && refOk && v.cont !== 'for' && occ.csHist.length >= CONT_K) newRef();   // moved, and a long-term model vouches: new reference
     } else if (against) sessionEnd('your long-term models say this is not you');
-    else sessSet('check', null);
+    else { if (occ.verified) enrolDoubt(); sessSet('check', null); }
   }
   // maturity: what the long-term holding model has to go on, and how often the models recognised the owner lately.
   // Holding angles: 20-degree cells of pitch and roll (from the windows' mean acceleration) with at least 3 enrolled windows.
@@ -1287,7 +1318,7 @@
     if (ref && wall - session.lastFor > REF_KEEP_S * 1000) ref = null;   // the reference is too old to speak for anyone
     const judge = policy === 'models' && holder === 'owner' && anchored();   // the models judge this pickup
     occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, shadow: !!model && !judge, shadowDone: false, shadowBy: '', shadowS: null, strong: false, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
+      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
   }
   function endOccasion(wall) {
     if (!occ) return;
@@ -1324,7 +1355,7 @@
     if (occ && elig) {
       occ.person = personCode(); occ.holder = holder; occ.elig++;
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
-      if (holder === 'owner' && occ.verified && session.state === 'in') { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; row.enrolled = true; trimOwner(); }
+      if (holder === 'owner' && occ.verified && session.state === 'in' && !occ.noEnrol) { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; row.enrolled = true; trimOwner(); }
       if (holder === 'other') { bg.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
       if (model) { const fd = famDist(f, occ.id); if (fd) { row.fam = fd.d; row.famThr = fd.thr; } row.hs = score(model, f); occ.hsHist.push({ t: row.wall, s: row.hs }); if (occ.hsHist.length > 60) occ.hsHist.shift(); occ.sum += row.hs; occ.n++; occ.hold = llrB(model.calib, occ.sum / occ.n, occ.n); fire('exHold', occ.hold); }
       if (holder === 'owner' && session.state === 'in' && ref && !ref.snap && !ref.fitting && ref.win.length < SNAP_WIN) { ref.win.push(f); if (ref.win.length === SNAP_WIN) buildRef(ref); }
@@ -1343,7 +1374,7 @@
       occ.person = personCode(); occ.holder = holder; occ.gSeen++;
       const f = WALK.features(withNoise(w.ch, NOISE_REF));   // noise matched to the H-MOG walking background
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
-      if (holder === 'owner' && occ.verified) {
+      if (holder === 'owner' && occ.verified && !occ.noEnrol) {
         ownerWalk.push(rec); DB.addWins([{ kind: 'owner_walk', ...rec }]); occ.gEnrolled++; row.enrolled = true;
         if (ownerWalk.length > MAX_ENROL) { const cut = ownerWalk[ownerWalk.length - MAX_ENROL].t; ownerWalk = ownerWalk.slice(-MAX_ENROL); DB.deleteWins(r => r.kind === 'owner_walk' && r.t < cut); }
       }
@@ -1510,7 +1541,7 @@
     fire('exSwipe', null);
     occ.swSeen++;
     const rec = { person: personCode(), occ: occ.id, t: nowMs(), f };
-    if (holder === 'owner' && occ.verified) {
+    if (holder === 'owner' && occ.verified && !occ.noEnrol) {
       ownerSw.push(rec); DB.addWins([{ kind: 'owner_swipe', ...rec }]); occ.swEnrolled++;
       if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); DB.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
     }
@@ -1563,7 +1594,7 @@
       await DB.set('model', model);
       status('Trained on ' + model.nWin + ' windows from ' + model.nOcc + ' pickups against ' + model.nBg + ' other people in ' +
         (model.trainMs / 1000).toFixed(1) + ' s (' + model.fits + ' fits, ' + model.itersPerFit.toFixed(1) + ' Newton steps each' + (model.warm ? ', warm start' : '') + ').' +
-        (model.eer4 != null ? ' Estimated error at 20 s held: ' + (100 * model.eer4).toFixed(1) + '% (equal error).' : '') + (model.calib ? '' : ' Calibration failed: too few pickups.') +
+        (model.eer4 != null ? ' Estimated error at 20 s held, against the background people: ' + (100 * model.eer4).toFixed(1) + '% (equal error).' : '') + (model.calib ? '' : ' Calibration failed: too few pickups.') +
         (swModel ? ' Swipes: ' + swModel.nWin + ' from ' + swModel.nOcc + ' pickups' + (swModel.calib ? '' : ', calibration not yet') + '.' : '') +
         (gaitModel ? ' Walking: ' + gaitModel.nWin + ' windows from ' + gaitModel.nOcc + ' pickups' + (gaitModel.eer4 != null ? ', est. error ' + (100 * gaitModel.eer4).toFixed(1) + '% at 20 s' : '') + '.' : ''));
     } catch (err) { status('Training: ' + err.message + (swModel || gaitModel ? ' (swipe or walking model updated).' : '.')); }
@@ -1900,8 +1931,8 @@
     ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
       (model ? ck(policy !== 'models' || anchored(), policy !== 'models' ? 'Unlock every pickup' : anchored() ? 'Models decide · unlock valid ' + anchorH2() + ' h' : 'Models decide · needs a Strong unlock') : '') +
       ck(mat.days >= IMPOSTOR_DAYS, 'Maturity ' + mat.days + 'd · ' + mat.angles + ' angles' + (mat.judged ? ' · ' + mat.rec + '/' + mat.judged + ' recognised' : '')) +
-      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (!model ? '' : model.nOcc >= 8 && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '%' : ' · est. error after 8 pickups')) +
-      ck(speedTier().name !== 'careful', 'Speed ~' + speedTier().secs + ' s') +
+      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (!model ? '' : model.nOcc >= 8 && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '% vs background' : ' · est. error after 8 pickups')) +
+      ck(speedTier().name !== 'careful', policy === 'models' ? 'Sign-in ~13 to 18 s' : 'Evidence ~' + speedTier().secs + ' s') +
       (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '') +
       (bgWalk.length ? ck(!!gaitModel, gaitModel ? 'Walking' : 'Walking ' + Math.min(ownerWalk.length, MIN_WIN) + ' of ' + MIN_WIN) : '');
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
@@ -2040,9 +2071,9 @@
   ui.bgFile.addEventListener('change', () => { importFiles([...ui.bgFile.files]).catch(err => status('Import failed: ' + err.message)); ui.bgFile.value = ''; });
   ui.train.addEventListener('click', () => train(true));
   const policyBtn = document.getElementById('policyBtn');
-  const policyShow = () => { policyBtn.textContent = 'After a put-down: ' + (policy === 'models' ? 'models decide' : 'Strong unlock every pickup'); };
+  const policyShow = () => { policyBtn.textContent = 'After a put-down: ' + (policy === 'models' ? 'models decide (experimental)' : 'Strong unlock every pickup'); };
   policyBtn.addEventListener('click', () => { policy = policy === 'models' ? 'unlock' : 'models'; DB.set('policy', policy); policyShow();
-    status(policy === 'models' ? 'After a put-down your models judge each pickup and sign you in when they recognise you (within 12 h of a Strong unlock).' : 'Every pickup now needs a Strong unlock.'); });
+    status(policy === 'models' ? 'After a put-down your models judge each pickup and sign you in when they recognise you (within 12 h of a Strong unlock). Experimental: they have not been shown to keep another person out.' : 'Every pickup now needs a Strong unlock.'); });
   ui.winCsv.addEventListener('click', saveWindows);
   ui.smpCsv.addEventListener('click', saveSamples);
   document.getElementById('m100CsvBtn').addEventListener('click', saveMotion100);
@@ -2070,7 +2101,7 @@
     ui.ver.textContent = 'v' + VERSION;
     try {
       const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr, pol] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef'), DB.get('policy')]);
-      policy = pol === 'unlock' ? 'unlock' : 'models'; policyShow();
+      policy = pol === 'models' ? 'models' : 'unlock'; policyShow();
       bgNoiseRef = bnr || null; swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
       if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
