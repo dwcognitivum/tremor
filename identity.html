@@ -254,12 +254,12 @@
 
 <details>
   <summary>How it works</summary>
-  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept for 10 minutes across put-downs and taken again when a long-term model recognises you in a new position. It can speak for you, never against: a new position looks the same as a new person. Evidence: window scores become a log likelihood ratio (+2.3 is 10 to 1 for you, −2.3 is 10 to 1 against) through a calibration fitted on this phone by leaving out a whole day at a time. One window can show at most 1.5, 20 s about 4, a pickup at most 6. Sessions: a Strong unlock signs you in. While you are signed in each expert votes for you, against, or not sure. Any vote for keeps you signed in; a vote against with none for signs you out, and so do 25 s with no vote for, and putting the phone down. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either your models judge each new pickup for up to 25 s and sign you in if one of them votes for you, for 12 hours after a Strong unlock; or every pickup needs a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
+  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept for 10 minutes across put-downs and taken again when a long-term model recognises you in a new position. It can speak for you, never against: a new position looks the same as a new person. Evidence: window scores become a log likelihood ratio (+2.3 is 10 to 1 for you, −2.3 is 10 to 1 against) through a calibration fitted on this phone by leaving out a whole day at a time. One window can show at most 1.5, 20 s about 4, a pickup at most 6. Sessions: a Strong unlock signs you in. While you are signed in each expert votes for you, against, or not sure. Any vote for keeps you signed in; a vote against with none for signs you out, and so do 25 s with no vote for, and putting the phone down. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either your models judge each new pickup for up to 27 s and sign you in if one of them votes for you (the holding model on its own needs six windows, about 18 s of still holding), for 12 hours after a Strong unlock; or every pickup needs a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
 </details>
 
 <script>
 (() => {
-  const VERSION = 44;
+  const VERSION = 45;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -302,6 +302,7 @@
   const CHAIN_RESET_S = 120;                                  // put down longer than this: evidence starts afresh
   const MIN_OCC = 3, MIN_WIN = 24, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
   const DEFAULT_RHO = 0.7;                                    // holding vs continuity correlation until measured
+  const WARN_OTHERS = 3;                                      // other people recorded on this phone below which the page warns that the models are unproven here
   const DECIDE = Math.log(10);                                // verdict threshold on summed evidence
   const RHO_GAIT = 0.5;                                       // gait vs the other experts (same hand and phone, different motion)
   const RHO_SWIPE = 0.6;                                      // swipe vs holding evidence correlation used in fusion
@@ -1176,7 +1177,10 @@
   // lock on AGAINST, and ask for a Strong unlock when not sure. Policy 'unlock': every pickup needs a Strong unlock.
   // Only windows of a pickup confirmed by a Strong unlock, while signed in, teach the long-term models.
   // Timers count seconds of motion DATA (sampleIdx): Safari pauses motion events while the page scrolls.
-  const CHECK_S = 25, PICKUP_S = 25, CONT_K = 4, CONT_SIGN_K = 3, REF_GRACE_S = 40, REF_KEEP_S = 600, ANCHOR_KEEP_S = 12 * 3600, WALK_BOOT_S = 120, VOTE_SPAN_S = 30;
+  // PICKUP_S 27 (25 to v44): six holding windows end ~18 s after the first still moment, and a pickup starts with movement.
+  // Harness, 30 Nov 2026, with the six-window rule (owner same sitting / after a change of activity / strangers of 240):
+  // 25 s 92% / 47% / 3; 27 s 93% / 48% / 3; 30 or 35 s 94% / 53% / 4 (one stranger signed in at 28 s). v44: 92% / 51% / 4.
+  const CHECK_S = 25, PICKUP_S = 27, CONT_K = 4, CONT_SIGN_K = 3, REF_GRACE_S = 40, REF_KEEP_S = 600, ANCHOR_KEEP_S = 12 * 3600, WALK_BOOT_S = 120, VOTE_SPAN_S = 30;
   const dataS = i => (sampleIdx - i) / FS;
   let session = { state: 'out', lastFor: 0, lastForI: 0, why: '', by: '', anchorAt: 0, votes: {} }, sessLog = [];
   let ref = null;          // the session's reference: { snap, win, startI, fitting }
@@ -1231,13 +1235,13 @@
     // once continuity has dropped, the long-term models judge only what came AFTER it: averaged with the windows from
     // before, a newcomer's first seconds would be outvoted by the owner's last ones (and the reference taken on him)
     const since = pending ? occ.start - 1 : Math.max(now - VOTE_SPAN_S * 1000, refOk && !contFor ? occ.changeAt : 0);
-    const lt = (hist, mdl) => {
+    const lt = (hist, mdl, minFor) => {
       const r = hist.filter(e => e.t > since).map(e => e.s).slice(-SIT_WIN);
       if (!mdl || !mdl.calib || !r.length) return 'unsure';
       const l = llrB(mdl.calib, mean(r), r.length);
-      return l >= DECIDE ? 'for' : l <= -DECIDE && (mdl.nDays || 1) >= IMPOSTOR_DAYS ? 'against' : 'unsure';
+      return l >= DECIDE && r.length >= (minFor || 1) ? 'for' : l <= -DECIDE && (mdl.nDays || 1) >= IMPOSTOR_DAYS ? 'against' : 'unsure';
     };
-    const v = { cont: contFor ? 'for' : 'abstain', hold: lt(occ.hsHist, model), walk: WALK_VOTES ? lt(occ.gsHist, gaitModel) : 'unsure' };
+    const v = { cont: contFor ? 'for' : 'abstain', hold: lt(occ.hsHist, model, pending ? HOLD_MIN_K : 1), walk: WALK_VOTES ? lt(occ.gsHist, gaitModel) : 'unsure' };
     session.votes = v;
     const against = v.hold === 'against' || v.walk === 'against';
     if (pending) {
@@ -1364,6 +1368,13 @@
   // (3) owners are wrongly flagged in 9% of uses with 2-4 enrolment days and 2% from 8 days on, so an Impostor verdict
   // needs IMPOSTOR_DAYS days of enrolment; (4) a pickup confirmed by a Strong unlock is the owner until it is put down.
   const SIT_WIN = 8, IMPOSTOR_DAYS = 8;
+  // A pickup is signed in by the holding model alone only on HOLD_MIN_K or more windows (~18 s of still holding). 30 Nov 2026,
+  // a second person on the tester's phone: her window scores swung between -10 and +4 (median -1.2, the owner's +2.5); one
+  // short hold began 2.9, 2.5, 2.9, 0.1 and the page signed her in on those four. Offline (ijepa two_person.py), with the bar
+  // that lets 90% of the owner's runs through, her runs passed 24% at 1 window, 6% at 4, none at 6, 8 or 12 (one sitting;
+  // on her own phone she passed about half at every length, so this slows a lucky start, it does not tell her from him).
+  // The evidence shown and the vote to stay signed in are unchanged.
+  const HOLD_MIN_K = 6;
   const llrB = (c, s, k) => { const ke = Math.min(k, SIT_WIN), v = llrOf(c, s, ke); if (v == null) return null; const b = Math.min(LLR_CAP, speedTier().a * Math.sqrt(ke)); return Math.max(-b, Math.min(b, v)); };
   // verdict speed: how much one window may say. A verdict (|evidence| >= 2.3) needs 2.3 / a squared windows; the first
   // window ends ~5 s after pickup and another follows every 2.56 s.
@@ -1925,12 +1936,17 @@
       (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
       (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; holding windows matched to the background (' + (bgNoiseRef ? 'its own level' : 'H-MOG level') + ') by adding accel ' + noiseFor(bgNoiseRef || NOISE_REF).slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + noiseFor(bgNoiseRef || NOISE_REF).slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = maturityText(mat) + ' Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '. Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
+    ui.dataDiag.textContent = maturityText(mat) + ' Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '; a pickup is signed in by holding alone after ' + HOLD_MIN_K + ' windows or more (~18 s). Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (model ? ' (model calibrated by leaving out a ' + (model.cvBy || 'pickup') + (model.nDays >= IMPOSTOR_DAYS ? '' : '; Impostor verdicts start at ' + IMPOSTOR_DAYS + ' enrolled days') + ')' : '') + '. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
-    const local = bg.filter(r => r.src === 'this phone').length;
-    ui.warn.textContent = '';
-    if (bg.length && local < 50) ui.dataDiag.textContent += ' Nobody else has been recorded on this phone yet: what is known about strangers comes from other phones. Run a test with another person when you can.';
+    // v44 turned this warning into a mild note, as 'overstated'. It was right: the one other person tested on a phone other
+    // than the background's was signed in by the holding model (30 Nov 2026).
+    const others = new Set(bg.filter(r => r.src === 'this phone').map(r => r.person)).size;
+    const oth = history.filter(h => h.holder === 'other' && h.n > 0), letIn = oth.filter(h => h.wouldIn).length;
+    const few = bg.length > 0 && !!model && others < WARN_OTHERS;
+    ui.warn.textContent = (few ? (others ? 'Only ' + others + ' other ' + (others === 1 ? 'person has' : 'people have') : 'Nobody else has') + ' been tested on this phone. The background people were recorded on other phones, so how often your models would let someone else in is not known. ' : '') +
+      (letIn ? 'Your models would have signed in someone else on ' + letIn + ' of the last ' + oth.length + ' pickups by other people. ' : '') +
+      (few || letIn ? 'Where it matters, set After a put-down to Strong unlock every pickup, and test with more people (Someone else).' : '');
     ui.occCsv.disabled = !history.length;
   }
   function renderTable() {
