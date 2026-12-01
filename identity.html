@@ -287,7 +287,7 @@
 
 <script>
 (() => {
-  const VERSION = 51;
+  const VERSION = 52;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -971,6 +971,14 @@
     const la = e.acceleration, hasLin = !!(la && la.x != null);
     const cur = { t, hasLin, v: [s * ag.x, s * ag.y, s * ag.z, ...calib.gmap.map(i => calib.gsign * abg[i]),
       ...(hasLin ? [la.x, la.y, la.z] : [0, 0, 0]), ...abg] };   // 0-2 accel, 3-5 gyro x y z, 6-8 linear accel, 9-11 raw alpha beta gamma
+    // v52: an event stamped no later than the one before it is dropped, not taken for a break in the stream. While the page is
+    // busy (a window being scored takes some tens of ms) Safari queues motion events and then hands them over with one time
+    // stamp; until v51 the second of them restarted the window being built. 1 Dec 2026, the tester's iPhone, two recordings:
+    // 20 of 40 grid restarts came exactly three samples after a window was finished with no time missing, and for about a
+    // minute after a Strong unlock or a page start a window arrived every 5.16 s where it should every 2.56 s, so the evidence
+    // built at half speed, the continuity reference (8 windows) took ~46 s where it should take ~23 s, and six windows could
+    // not arrive inside the 27 s a pickup is judged. The harness never showed it: its time stamps always increase.
+    if (prev && t <= prev.t && prev.t - t < 1) return;
     if (!prev || t - prev.t > MAX_GAP_S || t <= prev.t) {
       // Safari pauses motion events while the page scrolls: short gaps only drop the window being built; a long one ends the pickup
       if (prev && t - prev.t > GAP_END_S) breakStream('no motion data for ' + Math.round(t - prev.t) + ' s');
@@ -2303,7 +2311,10 @@
     await DB.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe' || r.kind === 'owner_walk'); owner = []; ownerSw = []; ownerWalk = []; swModel = null; gaitModel = null; await DB.set('swModel', null); await DB.set('gaitModel', null); model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
   ui.delBg.addEventListener('click', async () => { if (!confirm('Delete all background windows (including people recorded on this phone)?')) return;
     await DB.deleteWins(r => r.kind === 'bg' || r.kind === 'bg_swipe' || r.kind === 'bg_walk'); bg = []; bgSw = []; bgWalk = []; render(); status('Background deleted.'); });
-  document.addEventListener('visibilitychange', () => { if (document.hidden && running) { breakStream('page hidden'); prev = null; } });
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden && running) { breakStream('page hidden'); prev = null; }
+    else if (!document.hidden && running) { try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (err) {} }   // v52: the browser drops the screen wake lock whenever the page is hidden; without this the screen could lock during a hold after coming back
+  });
   for (const el of [ui.ownerCode, ui.otherCode]) el.addEventListener('change', () => DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]));
   // fake sign-in: a name for the greeting only; the motion model is what decides
   function signIn() {
