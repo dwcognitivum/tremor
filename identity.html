@@ -287,7 +287,7 @@
 
 <script>
 (() => {
-  const VERSION = 52;
+  const VERSION = 53;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1035,6 +1035,10 @@
     const i = sampleIdx++;
     samples.push([i, t, ...c, ctx]);
     if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
+    if (occ && occ.align && ctx === 'still') {   // v53: settled in the hand
+      occ.align = false;
+      if (ctxBuf && ctxBuf.filter(c => !ELIGIBLE.has(c)).length > (1 - ELIGIBLE_FRAC) * WIN) { segBuf = null; ctxBuf = null; }
+    }
     if (!segBuf) { segBuf = { i0: i, ch: [[], [], [], [], [], []] }; ctxBuf = []; }
     for (let k = 0; k < 6; k++) segBuf.ch[k].push(c[k]);
     ctxBuf.push(ctx);
@@ -1191,6 +1195,12 @@
     return 'still';
   }
 
+  // v53: the first window of a pickup starts with the pickup. Windows used to run on from the start of the stream, 2.56 s apart
+  // whatever the phone was doing, so the first one free of surface samples ended up to 2.56 s later than it had to, and the
+  // first figure came 7 to 12 s after a pickup on the tester's phone (1 Dec 2026). Now the window being built is dropped when a
+  // pickup begins (it holds surface samples and could not count), so the first one ends 5.12 s later; if by the time the phone
+  // is first 'still' more of the lift is in it than a window may hold (ELIGIBLE_FRAC), it is started again there.
+  const alignWindow = () => { segBuf = null; ctxBuf = null; if (occ) occ.align = true; };
   // ---------- pickups (occasions) and evidence chains ----------
   function ctxTick() {
     ctx = ctxClassify();
@@ -1212,12 +1222,12 @@
       surfaceSince = null; offSince = null;
       if (occ) { endOccasion(restT); restG = gravFast ? gravFast.slice() : null; }   // resting on a lap or cushion, or propped with no hand on it: not held; whoever lifts it next is a new pickup
       else if (!restG) restG = gravFast ? gravFast.slice() : null;
-      else if (ctx !== 'propped' && lifted()) { flatSince = wall; startOccasion(wall); restG = null; }   // lifted, though still held level: a pickup (and the rest clock starts again)
+      else if (ctx !== 'propped' && lifted()) { flatSince = wall; startOccasion(wall); alignWindow(); restG = null; }   // lifted, though still held level: a pickup (and the rest clock starts again)
     } else {
       surfaceSince = null;
       if (!occ) {
         if (offSince === null) offSince = wall;
-        if (!restG || lifted() || wall - offSince >= LIFT_WAIT_S * 1000) { startOccasion(wall); restG = null; offSince = null; }
+        if (!restG || lifted() || wall - offSince >= LIFT_WAIT_S * 1000) { startOccasion(wall); alignWindow(); restG = null; offSince = null; }
       }
     }
     if (occ && session.state === 'out' && !occ.pickDone && dataS(occ.startI) > PICKUP_S) { occ.pickDone = true; session.why = 'your models were not sure who picked it up'; }
@@ -1379,7 +1389,7 @@
     if (ref && wall - session.lastFor > REF_KEEP_S * 1000) ref = null;   // the reference is too old to speak for anyone
     const judge = policy === 'models' && holder === 'owner' && anchored();   // the models judge this pickup
     occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, shadow: !!model && !judge, shadowDone: false, shadowBy: '', shadowS: null, strong: false, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, over: false, nIn: 0, ceilN: 0, hz: [], bz: [], held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
+      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, align: false, over: false, nIn: 0, ceilN: 0, hz: [], bz: [], held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
   }
   function endOccasion(wall) {
     if (!occ) return;
