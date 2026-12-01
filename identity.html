@@ -87,6 +87,20 @@
   .mini { position: relative; height: 5px; background: var(--grid); border-radius: 3px; margin-top: 3px; }
   .mini::after { content: ""; position: absolute; left: 50%; top: -1px; bottom: -1px; width: 1px; background: var(--rule); }
   .mini i { position: absolute; top: 0; bottom: 0; border-radius: 3px; }
+  .trk .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .trk4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 3px 0 2px; }
+  .slot { border: 1px solid var(--grid); border-radius: 5px; padding: 4px 6px; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .slot.now { border: 1px dashed var(--ink-2); } .slot.sum { border-color: var(--ink); } .slot.none { opacity: 0.4; }
+  .slot .v { font-size: 15px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .trkrow { display: flex; align-items: center; gap: 6px; }
+  .trkax { position: relative; flex: 1; height: 16px; }
+  .trkax::before { content: ""; position: absolute; left: 0; right: 0; top: 6px; height: 4px; background: var(--grid); border-radius: 2px; }
+  .trkax::after { content: ""; position: absolute; left: 50%; top: 1px; bottom: 1px; width: 1px; background: var(--rule); }
+  .trkax em { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--ink); display: none; }
+  .trkax i { position: absolute; top: 4px; width: 8px; height: 8px; margin-left: -4px; border-radius: 50%; background: var(--ink-2); opacity: 0.6; box-sizing: border-box; }
+  .trkax i.now { background: #fff; border: 2px solid var(--ink-2); opacity: 1; }
+  .trkax i.sum { top: 2px; width: 12px; height: 12px; margin-left: -6px; background: var(--ink); border: 2px solid #fff; opacity: 1; }
+  .trk > .s { white-space: normal; }
   .node.verdict b { font-size: 14px; }
   .reader { position: fixed; inset: 0; z-index: 10; background: var(--paper); display: flex; flex-direction: column; touch-action: none; }
   .rd-bar { display: flex; align-items: center; gap: 8px; padding: calc(env(safe-area-inset-top) + 8px) 12px 8px; background: var(--panel); border-bottom: 1.5px solid var(--rule); font-size: 13px; color: var(--muted); }
@@ -186,6 +200,17 @@
     <span class="arrow">▶</span>
     <div class="node verdict" id="moeVerdict"><b id="moeVerdictT"></b></div>
   </div>
+  <div class="node trk" id="exTrack">
+    <div class="head"><b>Pickup record</b><span id="trkWho"></span></div>
+    <div class="trk4">
+      <div class="slot"><span class="l"></span><span class="v"></span></div>
+      <div class="slot"><span class="l"></span><span class="v"></span></div>
+      <div class="slot"><span class="l"></span><span class="v"></span></div>
+      <div class="slot sum"><span class="l"></span><span class="v"></span></div>
+    </div>
+    <div class="trkrow"><span>−3</span><div class="trkax" id="trkAx"><em></em></div><span>+3</span></div>
+    <span class="s" id="trkNote"></span>
+  </div>
 </section>
 
 <div class="checks" id="checks"></div>
@@ -254,12 +279,12 @@
 
 <details>
   <summary>How it works</summary>
-  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in; a pickup in which the session comes to doubt who is holding the phone stops teaching the models, and its last four windows are discarded. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept across put-downs for 10 minutes after an expert last spoke for you, and taken again at each Strong unlock and when your holding model signs you in after a put-down. It can speak for you, never against: a new position looks the same as a new person. Same-person check (silent, v47): when a pair model is loaded (Setup: Load background), each held window is also compared with the mean of each of your enrolled holds by a model trained to tell two holds of one person from holds of two people; the best match is saved with the windows. It has no vote yet. Track record (silent, v48): each pickup's holding scores (its first six windows, two at least) are averaged, and the last three pickups by the same holder since your last Strong unlock are averaged again and saved with the pickups. Separate pickups are fresh looks at the holder, so three say more than one; it cannot speak for a single pickup. It has no vote yet. Evidence: window scores become a figure on a log scale (+2.3 or more counts as a vote for you, −2.3 or less as a vote against) through a calibration that leaves out a whole day of yours at a time (a pickup, while there is one day) and takes the background people as everyone else. It is not the odds against a real person holding your phone: someone recorded the way you are looks more like you than the background people do. One window can show at most 1.5, 20 s about 4, one expert at most 4.2. Sessions: a Strong unlock signs you in. While you are signed in, continuity has the final say: as long as your hold matches the reference you stay signed in. When it stops matching, the page shows checking and your long-term models cannot vouch for you (they are not yet proven against other people on a phone); if the hold does not match again within 25 s you are signed out and need a Strong unlock. A long-term vote against you signs you out at once unless continuity still agrees, and putting the phone down always signs you out. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either every pickup needs a Strong unlock (the default); or, as an experiment, your models judge each new pickup for up to 27 s and sign you in if one of them votes for you (the holding model on its own needs six windows, about 18 s of still holding; the same hold as before the put-down needs three), for 12 hours after a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
+  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in; a pickup in which the session comes to doubt who is holding the phone stops teaching the models, and its last four windows are discarded. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept across put-downs for 10 minutes after an expert last spoke for you, and taken again at each Strong unlock and when your holding model signs you in after a put-down. It can speak for you, never against: a new position looks the same as a new person. Same-person check (silent, v47): when a pair model is loaded (Setup: Load background), each held window is also compared with the mean of each of your enrolled holds by a model trained to tell two holds of one person from holds of two people; the best match is saved with the windows. It has no vote yet. Track record (v48; shown in the live panel as the Pickup record from v49; no vote): each pickup's holding scores (its first six windows, two at least) are averaged, and the last three pickups by the same holder since your last Strong unlock are averaged again and saved with the pickups. Separate pickups are fresh looks at the holder, so three say more than one; it cannot speak for a single pickup. It has no vote yet. Evidence: window scores become a figure on a log scale (+2.3 or more counts as a vote for you, −2.3 or less as a vote against) through a calibration that leaves out a whole day of yours at a time (a pickup, while there is one day) and takes the background people as everyone else. It is not the odds against a real person holding your phone: someone recorded the way you are looks more like you than the background people do. One window can show at most 1.5, 20 s about 4, one expert at most 4.2. Sessions: a Strong unlock signs you in. While you are signed in, continuity has the final say: as long as your hold matches the reference you stay signed in. When it stops matching, the page shows checking and your long-term models cannot vouch for you (they are not yet proven against other people on a phone); if the hold does not match again within 25 s you are signed out and need a Strong unlock. A long-term vote against you signs you out at once unless continuity still agrees, and putting the phone down always signs you out. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either every pickup needs a Strong unlock (the default); or, as an experiment, your models judge each new pickup for up to 27 s and sign you in if one of them votes for you (the holding model on its own needs six windows, about 18 s of still holding; the same hold as before the put-down needs three), for 12 hours after a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
 </details>
 
 <script>
 (() => {
-  const VERSION = 48;
+  const VERSION = 49;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -888,7 +913,7 @@
   // beta about x, gamma about y; Safari passes iOS's x, y, z through as alpha, beta, gamma. gyroCheck confirms or corrects it.
   const GMAP_DEFAULT = IOS ? [0, 1, 2] : [1, 2, 0];
   let calib = { restS: [], noiseS: [], gain: 1, bias: [0, 0, 0], accelSign: IOS ? -1 : 1, gmap: GMAP_DEFAULT, gsign: 1 };   // restS: [|g|, gx, gy, gz] per rest second
-  let holdNorm = null, track = { key: '', z: [], b: [] };   // the track record (v48, silent): the owner's own holding scores to standardise by; the current run of pickups
+  let holdNorm = null, track = { key: '', z: [], b: [], t: [] };   // the track record (v48; shown from v49; no vote): the owner's own holding scores to standardise by; the current run of pickups (t: when each began, for the display)
   let pairModel = null, pairLib = null;   // the pair expert (v47, silent): its loaded model and { refs, n, mu, sd, hMu, hSd }
   let cred = null, model = null, owner = [], bg = [];   // owner / bg: windows {person, occ, t, f}
   // red-team harness (ijepa/redteam_*.py + scratch driver): with ?harness in the URL the page's clock and motion input are
@@ -1333,8 +1358,8 @@
     {   // track record (silent): a Strong unlock starts it again; otherwise this pickup joins the run of pickups by the same holder
       const avg = a => a.reduce((x, y) => x + y, 0) / a.length, key = occ.holder === 'owner' ? 'owner' : occ.person;
       const z = occ.hz.length >= 2 ? avg(occ.hz) : null, zb = occ.bz.length >= 2 ? avg(occ.bz) : null;
-      if (occ.strong) track = { key: '', z: [], b: [] };
-      else if (z != null) { if (track.key !== key) track = { key, z: [], b: [] }; track.z.push(z); track.b.push(zb); if (track.z.length > TRACK_M) { track.z.shift(); track.b.shift(); } }
+      if (occ.strong) track = { key: '', z: [], b: [], t: [] };
+      else if (z != null) { if (track.key !== key) track = { key, z: [], b: [], t: [] }; track.z.push(z); track.b.push(zb); track.t.push(occ.start); if (track.z.length > TRACK_M) { track.z.shift(); track.b.shift(); track.t.shift(); } fire('exTrack', null); }
       const mine = !occ.strong && z != null && track.key === key;
       row.holdZ = z; row.bothZ = zb; row.trackN = mine ? track.z.length : 0; row.trackZ = mine ? avg(track.z) : null; row.trackBothZ = mine && track.b.every(v => v != null) ? avg(track.b) : null;
     }
@@ -1391,7 +1416,7 @@
   // 125 stranger runs of three pickups): how often the owner's record outscores a stranger's after 1, 2, 3 pickups, holding
   // 0.79, 0.85, 0.85; with the pair expert as well (b: the pickups' both_z) 0.86, 0.91, 0.92; ten seconds a pickup does as
   // well as eighteen. Saved with the pickups (hold_z, both_z, track_n, track_z, track_both_z) and shown in the diagnostics;
-  // it has no vote.
+  // it has no vote. v49: also shown in the live panel (renderTrack) so it can be watched; still no vote.
   const TRACK_M = 3, TRACK_WIN = 6;
   function holdPrepare() {   // the owner's own holding scores, over the same holds the pair library uses
     holdNorm = null;
@@ -1399,7 +1424,15 @@
     const holds = groupOcc(owner).filter(o => o.f.length >= PAIR_MIN_WIN).sort((a, b) => b.t - a.t).slice(0, PAIR_MAX_HOLDS), hs = [];
     for (const o of holds) { const step = Math.max(1, Math.floor(o.f.length / PAIR_NORM_WIN)); for (let i = 0; i < o.f.length; i += step) hs.push(score(model, o.f[i])); }
     if (hs.length < 8) return;
-    const m = hs.reduce((x, y) => x + y, 0) / hs.length; holdNorm = { mu: m, sd: Math.sqrt(hs.reduce((x, y) => x + (y - m) ** 2, 0) / hs.length) + 1e-9 };
+    const m = hs.reduce((x, y) => x + y, 0) / hs.length, sd = Math.sqrt(hs.reduce((x, y) => x + (y - m) ** 2, 0) / hs.length) + 1e-9;
+    // v49, for the display only: the level nine in ten of the owner's own enrolled holds beat, each hold scored as a pickup is
+    // (the mean of its first TRACK_WIN windows). These holds trained the model, so a fresh pickup falls below it far more often
+    // than one time in ten. Harness, this page, Oxford background, strangers on the owner's phone (ijepa/v49_tick_check.py, one
+    // set, 17 owners, 1 Dec 2026): below the tick, owners' single pickups 60 of 133 and strangers' 111 of 124; the mean of
+    // three pickups, owners 12 of 38 and strangers 37 of 37. Left of the tick says little; right of it was rare for a
+    // stranger. Not a rule: one dataset for owners and strangers, which flatters it.
+    const per = holds.map(o => { const a = o.f.slice(0, TRACK_WIN).map(x => (score(model, x) - m) / sd); return a.reduce((x, y) => x + y, 0) / a.length; }).sort((a, b) => a - b);
+    holdNorm = { mu: m, sd, low: per.length >= 10 ? per[Math.floor(per.length / 10)] : null };
   }
   function pairPrepare() {   // the library of enrolled holds, and the owner's own scores to standardise by
     pairLib = null;
@@ -1957,6 +1990,42 @@
     const t = label || (verdictLLR == null ? (model ? 'Not sure yet' : 'Learning') : verdictLLR >= DECIDE ? 'Hello' : verdictLLR <= -DECIDE ? 'Impostor' : 'Not sure');
     const vt = document.getElementById('moeVerdictT'); vt.textContent = t + (occ && occ.idAt != null ? ' · ' + Math.round((occ.idAt - occ.start) / 1000) + ' s' : '');
     vt.style.color = t === 'Hello' ? 'var(--good)' : t === 'Impostor' ? 'var(--mark)' : 'var(--ink)';
+    renderTrack();
+  }
+  // v49: the track record in the live panel, so it can be watched. Three slots hold the pickups that make up the record (the
+  // pickup in hand is the dashed one, filling as its windows arrive) and the fourth is their mean: what the pickups file
+  // would save if the phone were put down now. One scale below them runs from −3 to +3 around the owner's enrolled average
+  // (0, the centre line): a soft dot for each pickup in the record, a ring for the pickup in hand, the dark dot for the mean
+  // (the owner's own pickups sit within a unit of 0, too close for a bar each to show anything). The tick is the level nine
+  // in ten of the owner's own enrolled holds beat. A description, not a decision: the record has no vote, and no level on
+  // it has been tested as a rule on a real phone.
+  function renderTrack() {
+    const el = document.getElementById('exTrack'); if (!el) return;
+    const avg = a => a.reduce((x, y) => x + y, 0) / a.length, hhmm = t => new Date(t).toTimeString().slice(0, 5);
+    const strong = !!(occ && occ.strong), key = occ ? (occ.holder === 'owner' ? 'owner' : occ.person) : track.key;
+    const kept = strong || (occ && track.key !== key) ? [] : track.z.map((z, i) => ({ z, l: hhmm(track.t[i]) }));   // an unlock, or another holder, starts it again
+    const cur = occ ? { z: occ.hz.length >= 2 ? avg(occ.hz) : null, l: strong ? 'unlocked' : 'now ' + occ.hz.length + '/' + TRACK_WIN, now: true } : null;
+    const shown = cur ? [...kept.slice(-(TRACK_M - 1)), cur] : kept;
+    const have = strong ? [] : shown.filter(s => s.z != null).map(s => s.z);   // an unlocked pickup is shown but not counted
+    const slots = el.querySelectorAll('.slot'), low = holdNorm ? holdNorm.low : null;
+    const sig = JSON.stringify([shown, have, low, !!holdNorm, key, strong, occ ? null : track.b]);   // repaint only when something changed
+    if (el.dataset.sig === sig) return; el.dataset.sig = sig;
+    const paint = (s, z, label, cls) => { s.className = 'slot' + (cls ? ' ' + cls : ''); s.querySelector('.l').textContent = label; s.querySelector('.v').textContent = z == null ? '·' : fmt(z); };
+    for (let i = 0; i < TRACK_M; i++) { const s = shown[i]; paint(slots[i], s ? s.z : null, s ? s.l : 'pickup ' + (i + 1), s ? (s.now ? 'now' : '') : 'none'); }
+    paint(slots[TRACK_M], have.length ? avg(have) : null, have.length ? 'mean of ' + have.length : 'mean', 'sum' + (have.length ? '' : ' none'));
+    const ax = document.getElementById('trkAx'), tk = ax.querySelector('em'), pos = z => (50 + Math.max(-3, Math.min(3, z)) / 6 * 100) + '%';
+    tk.style.display = low == null ? 'none' : 'block'; if (low != null) tk.style.left = pos(low);
+    ax.querySelectorAll('i').forEach(d => d.remove());
+    const dot = (z, cls) => { const d = document.createElement('i'); if (cls) d.className = cls; d.style.left = pos(z); ax.appendChild(d); };
+    for (const s of shown) if (s.z != null) dot(s.z, s.now ? 'now' : '');
+    if (have.length) dot(avg(have), 'sum');
+    el.classList.toggle('off', !holdNorm);
+    document.getElementById('trkWho').textContent = !holdNorm ? 'needs a trained holding model' : (!key || key === 'owner' ? 'you' : key.replace(/^other:/, '')) + ' · no vote';
+    const pairB = !occ && track.z.length && track.b.every(v => v != null) ? ' With the pair model: ' + fmt(avg(track.b)) + '.' : '';
+    document.getElementById('trkNote').textContent = !holdNorm ? 'Starts once the holding model has trained.'
+      : strong ? 'Strong unlock: certain it is you, so the record starts again at the next pickup.'
+      : !shown.length ? 'Nothing since the last Strong unlock. A pickup held still for about 10 s joins the record.'
+      : '0 is your enrolled average.' + (low == null ? '' : ' Tick: nine in ten of the holds you enrolled score right of it; a fresh pickup of yours may not.') + pairB;
   }
 
   const enrolledOcc = () => groupOcc(owner).length;
@@ -2047,7 +2116,7 @@
       (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
       (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; holding windows matched to the background (' + (bgNoiseRef ? 'its own level' : 'H-MOG level') + ') by adding accel ' + noiseFor(bgNoiseRef || NOISE_REF).slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + noiseFor(bgNoiseRef || NOISE_REF).slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = maturityText(mat) + ' Track record (silent, no vote): ' + (track.z.length ? track.z.length + ' pickup' + (track.z.length === 1 ? '' : 's') + ' by the same holder since the last Strong unlock, mean ' + (track.z.reduce((x, y) => x + y, 0) / track.z.length).toFixed(1) + ' (0 is your enrolled average)' + (track.b.every(v => v != null) ? ', with the pair model ' + (track.b.reduce((x, y) => x + y, 0) / track.b.length).toFixed(1) : '') : 'nothing since the last Strong unlock') + '.' + ' Same-person check: ' + (!pairModel ? 'no pair model loaded' : pairLib ? 'library of ' + pairLib.n + ' enrolled holds' : 'loaded, waiting for a holding model and two enrolled holds') + ' (silent, no vote).' + ' Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '; a pickup is signed in by holding alone after ' + HOLD_MIN_K + ' windows or more (~18 s). Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
+    ui.dataDiag.textContent = maturityText(mat) + ' Track record (no vote): ' + (track.z.length ? track.z.length + ' pickup' + (track.z.length === 1 ? '' : 's') + ' by the same holder since the last Strong unlock, mean ' + (track.z.reduce((x, y) => x + y, 0) / track.z.length).toFixed(1) + ' (0 is your enrolled average)' + (track.b.every(v => v != null) ? ', with the pair model ' + (track.b.reduce((x, y) => x + y, 0) / track.b.length).toFixed(1) : '') : 'nothing since the last Strong unlock') + '.' + ' Same-person check: ' + (!pairModel ? 'no pair model loaded' : pairLib ? 'library of ' + pairLib.n + ' enrolled holds' : 'loaded, waiting for a holding model and two enrolled holds') + ' (silent, no vote).' + ' Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '; a pickup is signed in by holding alone after ' + HOLD_MIN_K + ' windows or more (~18 s). Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (model ? ' (model calibrated by leaving out a ' + (model.cvBy || 'pickup') + (model.nDays >= IMPOSTOR_DAYS ? '' : '; Impostor verdicts start at ' + IMPOSTOR_DAYS + ' enrolled days') + ')' : '') + '. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     // v44 turned this warning into a mild note, as 'overstated'. It was right: the one other person tested on a phone other
