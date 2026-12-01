@@ -274,6 +274,7 @@
   </div>
   <input type="file" id="bgFile" accept=".json,.csv,application/json,text/csv" multiple hidden>
   <p class="note">To add someone to your background: send them this page's address with ?contribute on the end. On their own phone it asks only for their initials and four 30-second holds, and saves two files. Load the windows file they send back with Load background.</p>
+  <p class="note">This phone's label is <b id="phoneLbl">not set yet</b>. It is written into the name of every file saved here, and each row of a samples file says who was holding the phone and when, so a recording cannot lose track of whose it is or which phone made it.</p>
   <p class="diag" id="diag"></p>
   <p class="diag" id="dataDiag"></p>
   <div class="row">
@@ -292,7 +293,7 @@
 
 <script>
 (() => {
-  const VERSION = 56;
+  const VERSION = 57;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -980,7 +981,12 @@
   let holder = 'owner';
   let running = false, measuring = false, intervals = [], lastEvT = null, gotEvents = false, noEventTimer = null, wakeLock = null, rateHz = 0;
   let prev = null, gridT = null, sampleIdx = 0, segBuf = null, ctxBuf = null;
-  const samples = [];          // [i, t, ax, ay, az, gx, gy, gz, ctx]
+  const samples = [];          // [i, t, ax, ay, az, gx, gy, gz, ctx, wall ms, holder, person]
+  // v57: every saved recording says who and where. On 30 Nov 2026 three samples files were told apart only by words added to
+  // their names by hand, and a day later nobody could say who had held which phone. Each sample now carries the clock time,
+  // the holder and the person; each phone makes itself a label once (phoneId) that goes into every file name and into the
+  // samples and windows files; and a recording for someone else asks for initials every time it is opened.
+  let phoneId = '', contribCode = '';
   const winLog = [];           // window rows for CSV
   let restBlock = [], calMode = false, calStartN = 0;
   const GCANDS = [];   // all 12 axis orders and signs tried by gyroCheck
@@ -1074,7 +1080,7 @@
     ctxSample(c, hasLin ? raw.slice(6, 9) : null);
     if (++tickN % TICK === 0) ctxTick();
     const i = sampleIdx++;
-    samples.push([i, t, ...c, ctx]);
+    samples.push([i, t, ...c, ctx, nowMs(), holder, personCode()]);
     if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
     if (!segBuf) { segBuf = { i0: i, ch: [[], [], [], [], [], []] }; ctxBuf = []; }
     for (let k = 0; k < 6; k++) segBuf.ch[k].push(c[k]);
@@ -1479,7 +1485,7 @@
     chain = null; lastPutDown = null; surfaceSince = null; flatSince = null; restG = null; offSince = null;
     if (why) status('Evidence reset: ' + why + '.');
   }
-  const personCode = () => holder === 'owner' ? (ui.ownerCode.value.trim() || 'me') : ('other:' + (ui.otherCode.value.trim() || 'p'));
+  const personCode = () => CONTRIB ? (contribCode || 'GUEST') : holder === 'owner' ? (ui.ownerCode.value.trim() || 'me') : ('other:' + (ui.otherCode.value.trim() || 'p'));
 
   // (The pair expert of v47 to v54, 'is this window from the same person as one of the enrolled holds?', was taken out in v55.
   // It never had a vote. On the harness it roughly halved the strangers passing after three pickups, but on the tester's own
@@ -1971,7 +1977,8 @@
       prog: calib.restS.length / REST_MIN_S, progText: calib.restS.length + ' of ' + REST_MIN_S + ' s still' };
     if (CONTRIB) {   // v56: four holds, then two files
       if (contrib.holds >= CONTRIB_HOLDS) {   // shown whether or not the phone is in the hand: people pick it up to tap
-        if (contrib.saved >= 2) return { title: 'Thank you: all done', sub: 'Send the two saved files to the person who asked you. You can close this page.' };
+        if (contrib.saved >= 2) return { title: 'Thank you: all done', sub: 'Send the two saved files to the person who asked you. If someone else will now record on this phone, tap below: the page starts again and asks for their initials.',
+          btn: ['Record another person', () => location.reload()] };
         const what = ['windows', 'samples'][contrib.saved];
         return { title: 'Save your recording: ' + (contrib.saved + 1) + ' of 2', sub: 'Tap to save the ' + what + ' file; the button then moves to the next. Nothing has been sent anywhere: these two files are the whole recording.',
           btn: ['Save ' + what, () => { [saveWindows, saveSamples][contrib.saved](); contrib.saved++; render(); }] };
@@ -2267,6 +2274,7 @@
 
   // ---------- saving (one file per tap: iOS shows a share sheet per download) ----------
   function download(name, rows) {
+    name = name.replace(/^identity_v\d+_/, m => m + (phoneId ? phoneId + '_' : ''));   // v57: the phone's label in every file name
     const blob = new Blob([rows.join('\n')], { type: 'text/csv' }), a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
@@ -2274,10 +2282,10 @@
   const num = (v, d = 4) => v == null ? '' : v.toFixed(d);
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   function saveWindows() {
-    const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'verified', 'enrolled',
+    const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'phone', 'verified', 'enrolled',
       'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
-    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (ui.ownerCode.value.trim() || 'guest') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
-      r.holder, r.person, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
+    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
+      r.holder, r.person, phoneId, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
   // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
@@ -2295,8 +2303,8 @@
     download('identity_v' + VERSION + '_motion100_' + stamp() + '.csv', ['t_s,ax,ay,az,gx,gy,gz,context,reading,touching', ...rows]);
   }
   function saveSamples() {
-    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (ui.ownerCode.value.trim() || 'guest') : '') + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context',
-      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8]].join(','))]);
+    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context,wall_ms,holder,person,phone',
+      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], Math.round(s[9]), s[10], String(s[11]).replace(/,/g, ';'), phoneId].join(','))]);
   }
   function saveOccasions() {
     download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr,first_verdict,seconds_to_first_verdict,outcome,hold_z,track_n,track_z,ceiling_windows',
@@ -2405,6 +2413,10 @@
   function signIn() {
     const n = ui.nameIn.value.trim();
     if (!n) { ui.nameIn.focus(); return; }
+    if (CONTRIB) {   // v57: the initials label this recording only. They are not stored, so the next person on this phone is asked
+      // again, and they never replace the owner's own code when this mode is opened on a phone that also runs the full page
+      contribCode = n.toUpperCase().replace(/[^A-Z0-9]+/g, '').slice(0, 12) || 'GUEST'; userName = n; ui.signin.hidden = true; ui.tapStart.hidden = running; render(); return;
+    }
     userName = n; DB.set('name', n); ui.signin.hidden = true; ui.tapStart.hidden = running;
     if (ui.ownerCode.value === 'me') { ui.ownerCode.value = n.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'me'; DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]); }
     render();
@@ -2424,9 +2436,12 @@
       const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr, pol, pm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef'), DB.get('policy'), DB.get('pairModel')]);
       policy = pol === 'models' ? 'models' : 'unlock'; policyShow();
       if (await DB.get('noHand') === false) noHandOn = false; noHandShow();
+      phoneId = await DB.get('phoneId') || '';   // v57: made once per phone (not from Math.random: the harness's noise uses that)
+      if (!phoneId) { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; phoneId = 'ph' + Array.from(crypto.getRandomValues(new Uint8Array(4)), b => A[b % 32]).join(''); DB.set('phoneId', phoneId); }
+      { const pl = document.getElementById('phoneLbl'); if (pl) pl.textContent = phoneId; }
       refused = await DB.get('refused') || null; quarDays = await DB.get('quarDays') || []; quarShow();
       bgNoiseRef = bnr || null; swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
-      userName = nm || '';
+      userName = CONTRIB ? '' : nm || '';
       if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
       cred = cr || null; model = m || null; history = h || [];
       if (codes) { ui.ownerCode.value = codes[0]; ui.otherCode.value = codes[1]; }
