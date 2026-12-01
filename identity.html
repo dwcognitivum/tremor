@@ -163,7 +163,7 @@
 <div class="banner" id="banner"><b id="verdict">Tap Start</b><span id="verdictSub"></span></div>
 
 <section class="next" id="next" aria-live="polite">
-  <small>Next step</small>
+  <small id="nextStage">Next step</small>
   <b id="nextTitle">Tap Start</b>
   <span id="nextSub"></span>
   <div class="prog" id="nextProg" hidden><i id="nextBar"></i></div>
@@ -173,7 +173,8 @@
 <div class="row">
   <button class="primary" id="startBtn">Start</button>
   <button class="secondary" id="unlockBtn" disabled>Strong unlock</button>
-  <button class="secondary" id="testBtn" disabled>Run a test</button>
+  <button class="secondary" id="testBtn" disabled>Test me</button>
+  <button class="secondary" id="testOtherBtn" disabled>Test with someone else</button>
   <button class="secondary" id="readBtn">Read</button>
 </div>
 
@@ -234,8 +235,8 @@
 </details>
 
 <details id="testSec">
-  <summary>Who is holding it (manual)</summary>
-  <p class="note">Run a test does this for you. By hand: select Someone else and type their code, hand the phone over (no strong unlock), let them hold it for 30 s and put it down; select Owner again when you take it back. Nothing they do is learned as you and they are never signed in; the pickups table records whether your models would have signed them in. Handed over starts the evidence afresh.</p>
+  <summary>Advanced: label the holder by hand</summary>
+  <p class="note">The two tests do this for you. Use this only for free-form recording: select Someone else and type their initials, let them pick the phone up from a table (no strong unlock), hold it for 25 s and put it down; select Owner when you take it back. Nothing they do is learned as you and they are never signed in. Changing the holder, or Handed over, ends the pickup and starts the evidence afresh, so this cannot measure a hand-over inside a signed-in session.</p>
   <div class="seg" id="holderSeg">
     <button id="hOwner" aria-pressed="true">Owner</button>
     <button id="hOther" aria-pressed="false">Someone else</button>
@@ -255,6 +256,7 @@
     <button class="secondary" id="smpCsvBtn" disabled>Save samples CSV</button>
     <button class="secondary" id="m100CsvBtn">Save 100 Hz motion + touch labels</button>
     <button class="secondary" id="occCsvBtn" disabled>Save pickups CSV</button>
+    <button class="secondary" id="enrolCsvBtn">Save enrolled windows</button>
     <button class="secondary" id="swCsvBtn" disabled>Save swipes CSV</button>
   </div>
 </details>
@@ -274,6 +276,7 @@
   <p class="diag" id="dataDiag"></p>
   <div class="row">
     <button class="secondary" id="forgetBtn">Forget recent learning</button>
+    <button class="secondary" id="quarBtn" disabled>No days set aside</button>
     <button class="secondary" id="delOwnerBtn">Delete owner data</button>
     <button class="secondary" id="delBgBtn">Delete background</button>
     <button class="secondary" id="signOutBtn">Change name</button>
@@ -287,7 +290,7 @@
 
 <script>
 (() => {
-  const VERSION = 53;
+  const VERSION = 54;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -670,7 +673,16 @@
     const C_REG = 0.1, MAX_NEG = 3000, CV_NEG = 1500;          // per-person logistic as in hmog_jepa.authenticate
     const KS = [1, 2, 4, 8, 16, 32, 64];                        // window counts used to fit the calibration
     const SNAP_WIN = 8;                                         // continuity snapshot: first 8 overlapping windows (~20 s) after a strong unlock
-    const MAX_CV_OCC = 12;                                      // most recent pickups used for calibration
+    const MAX_CV_OCC = 12;                                      // pickups used for calibration while there is one enrolled day
+    // v54: with two days or more the calibration is fitted on pickups from every enrolled day (the CAL_DAYS latest days, up to
+    // CAL_PER_DAY pickups spread over each), each scored by a model trained without its day. Until v53 it was the MAX_CV_OCC
+    // most recent pickups, so one session of unusual pickups replaced the whole set. 1 Dec 2026, the tester's phone, after a
+    // morning of test unlocks (in a car, the phone propped, many short ones): the three numbers recovered from its windows
+    // files (ijepa/calib_recover.py) went from needing a score of ~1.1 for +2.3 at six windows (29 Nov) to 1.7-1.9, then 3.2
+    // with a1 below zero (more score, less evidence), then an intercept of -1.5, and the owner was no longer recognised until
+    // the last 24 h of learning were removed. One fit per day and half of the background serves all that day's pickups, so
+    // 6 days cost the 12 fits the 12 pickups did.
+    const CAL_DAYS = 6, CAL_PER_DAY = 8;
     const TOL = 1e-6;                                           // Newton stops when no coefficient moves more than this
 
     function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
@@ -758,11 +770,12 @@
     }
     function score(m, x) { let s = m.b; for (let j = 0; j < x.length; j++) s += m.w[j] * (x[j] - m.mu[j]) / m.sd[j]; return s; }
     // calibration: mean score s over k windows -> LLR = a1 s + a2 s ln k + b, fitted with balanced weights so the prior is removed
-    function fitCalib(rows) {
+    function fitCalib(rows, strict) {
       if (rows.filter(r => r.y).length < 3 || rows.filter(r => !r.y).length < 3) return null;
       const X = rows.map(r => Float64Array.of(r.s, r.s * Math.log(r.k))), y = rows.map(r => r.y);
       const { w, b } = fitLR(X, y, balanced(y), 1e-3);
       if (!(w[0] + w[1] * Math.log(4) > 0)) return null;   // a calibration that reverses the score is a failed fit
+      if (strict && !(w[0] >= 0 && w[0] + w[1] * Math.log(8) > 0)) return null;   // v54: nor at one window, nor at eight
       return { a1: w[0], a2: w[1], b };
     }
     const llrOf = (c, s, k) => c ? c.a1 * s + c.a2 * s * Math.log(k) + c.b : null;
@@ -798,7 +811,11 @@
       opts = opts || {};
       owner = spread(owner, opts.perOcc || PER_OCC);
       const cvNeg = opts.cvNeg || CV_NEG, maxNeg = opts.maxNeg || MAX_NEG, cont = opts.cont !== false;
-      const t0 = Date.now(), r = rng(7), occs = groupOcc(owner).sort((a, b) => b.t - a.t).slice(0, opts.maxCvOcc || MAX_CV_OCC);
+      const t0 = Date.now(), r = rng(7), nDays = new Set(owner.map(x => dayOf(x.t))).size, byDay = nDays >= 2;
+      const allOcc = groupOcc(owner).sort((a, b) => b.t - a.t), maxCv = opts.maxCvOcc || MAX_CV_OCC;
+      const even = (a, n) => a.length <= n ? a : Array.from({ length: n }, (_, i) => a[Math.floor((i + 0.5) * a.length / n)]);
+      const calDays = [...new Set(allOcc.map(o => dayOf(o.t)))].slice(0, CAL_DAYS);   // latest first
+      const occs = byDay ? calDays.flatMap(d => even(allOcc.filter(o => dayOf(o.t) === d), CAL_PER_DAY)) : even(allOcc, maxCv);
       const warm = prev && prev.w ? prev : null;
       let iters = 0, fits = 0;
       const fit = (pos, neg, wm) => { const m = trainPerson(pos, neg, wm); iters += m.iters; fits++; return m; };
@@ -807,17 +824,18 @@
       const bgOcc = [groupOcc(bg.filter(x => half[0].has(x.person))), groupOcc(bg.filter(x => half[1].has(x.person)))];
       const negOf = h => sample(bg.filter(x => half[h].has(x.person)).map(x => x.f), cvNeg, r);
       const prefixes = (scores, add) => { let s = 0; for (let k = 1; k <= scores.length; k++) { s += scores[k - 1]; if (KS.includes(k) || k === scores.length) add(s / k, k); } };
-      const hRows = [], cRows = [], pairs = [], nDays = new Set(owner.map(x => dayOf(x.t))).size, byDay = nDays >= 2;
+      const hRows = [], cRows = [], pairs = [], fitCache = new Map(); let contN = 0;
       for (let j = 0; j < occs.length; j++) {
         progress('calibration ' + (j + 1) + ' of ' + occs.length);
         const h = j % 2, imp = sample(bgOcc[1 - h], 40, r);   // negatives from one half of the background, impostors from the other
-        const dj = dayOf(occs[j].t), pos = owner.filter(x => byDay ? dayOf(x.t) !== dj : x.occ !== occs[j].occ).map(x => x.f), neg = negOf(h);
-        const m = fit(pos, neg, warm);
+        const dj = dayOf(occs[j].t), key = byDay ? dj + ':' + h : 'p' + j;   // a day left out: its pickups share the fit (one per half of the background)
+        if (!fitCache.has(key)) { const pos = owner.filter(x => byDay ? dayOf(x.t) !== dj : x.occ !== occs[j].occ).map(x => x.f), ng = negOf(h); fitCache.set(key, { m: fit(pos, ng, warm), neg: ng }); }
+        const { m, neg } = fitCache.get(key);
         const gen = occs[j].f.map(x => score(m, x));
-        prefixes(gen, (s, k) => hRows.push({ s, k, y: 1 }));
+        prefixes(gen, (s, k) => hRows.push({ s, k, y: 1, d: dj }));
         const impScores = imp.map(o => o.f.map(x => score(m, x)));
         for (const sc of impScores) prefixes(sc, (s, k) => hRows.push({ s, k, y: 0 }));
-        if (cont && occs[j].f.length > SNAP_WIN) {   // continuity: snapshot from the pickup's first windows, scored on its rest
+        if (cont && occs[j].f.length > SNAP_WIN && contN++ < maxCv) {   // continuity (at most maxCv snapshots: each is a fit of its own): snapshot from the pickup's first windows, scored on its rest
           const sm = fit(occs[j].f.slice(0, SNAP_WIN), neg, null);
           const g2 = occs[j].f.slice(SNAP_WIN).map(x => score(sm, x)), gh = gen.slice(SNAP_WIN);
           prefixes(g2, (s, k) => { cRows.push({ s, k, y: 1 }); pairs.push({ k, y: 1, c: s, h: gh.slice(0, k).reduce((a, b) => a + b, 0) / k }); });
@@ -825,17 +843,22 @@
             prefixes(c2, (s, k) => { cRows.push({ s, k, y: 0 }); pairs.push({ k, y: 0, c: s, h: h2.slice(0, k).reduce((a, b) => a + b, 0) / k }); }); });
         }
       }
-      const hc = fitCalib(hRows), cc = fitCalib(cRows);
+      const strictC = fitCalib(hRows, true), calKept = !strictC && !!(warm && warm.calib);   // v54: a fit that fails the strict test gives way to the calibration in use, else to the old test
+      const hc = strictC || (warm && warm.calib) || fitCalib(hRows), cc = fitCalib(cRows);
       let rho = null;
       if (hc && cc) {
         const rs = [1, 0].map(y => { const p = pairs.filter(q => q.y === y); return corr(p.map(q => llrOf(hc, q.h, q.k)), p.map(q => llrOf(cc, q.c, q.k))); }).filter(v => v != null);
         if (rs.length) rho = rs.reduce((a, b) => a + b, 0) / rs.length;
       }
       const at = k => eer(hRows.filter(q => q.y && q.k === k).map(q => q.s), hRows.filter(q => !q.y && q.k === k).map(q => q.s));
+      // v54: of the owner's pickups on the established days (all but the newest once there are three), scored by models trained
+      // without their day, the share that reaches 10 to 1 at four windows under this calibration: what the owner would notice
+      const estab = hRows.filter(q => q.y && q.k === 4 && (!byDay || calDays.length < 3 || q.d !== dayOf(allOcc[0].t)));
+      const ownPass4 = hc && estab.length >= 6 ? estab.filter(q => llrOf(hc, q.s, 4) >= Math.log(10)).length / estab.length : null;
       progress('final model');
       const fm = fit(owner.map(x => x.f), sample(bg.map(x => x.f), maxNeg, r), warm);
       return { mu: fm.mu, sd: fm.sd, w: fm.w, b: fm.b, calib: hc, ccalib: cc, rho, eer1: at(1), eer4: at(4),
-        nOcc: groupOcc(owner).length, nWin: owner.length, nBg: people.length, nDays, cvBy: byDay ? 'day' : 'pickup', trainedAt: Date.now(),
+        nOcc: groupOcc(owner).length, nWin: owner.length, nBg: people.length, nDays, cvBy: byDay ? 'day' : 'pickup', calVer: 2, calOcc: occs.length, calDays: byDay ? calDays.length : 1, calKept, ownPass4, ownPassN: estab.length, calOwn4: hRows.filter(q => q.y && q.k === 4).length, trainedAt: Date.now(),
         trainMs: Date.now() - t0, fits, itersPerFit: fits ? iters / fits : 0, warm: !!warm };
     }
     function trainSnapshot(pos, neg) { return trainPerson(pos, neg, null); }
@@ -1035,10 +1058,6 @@
     const i = sampleIdx++;
     samples.push([i, t, ...c, ctx]);
     if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
-    if (occ && occ.align && ctx === 'still') {   // v53: settled in the hand
-      occ.align = false;
-      if (ctxBuf && ctxBuf.filter(c => !ELIGIBLE.has(c)).length > (1 - ELIGIBLE_FRAC) * WIN) { segBuf = null; ctxBuf = null; }
-    }
     if (!segBuf) { segBuf = { i0: i, ch: [[], [], [], [], [], []] }; ctxBuf = []; }
     for (let k = 0; k < 6; k++) segBuf.ch[k].push(c[k]);
     ctxBuf.push(ctx);
@@ -1195,12 +1214,9 @@
     return 'still';
   }
 
-  // v53: the first window of a pickup starts with the pickup. Windows used to run on from the start of the stream, 2.56 s apart
-  // whatever the phone was doing, so the first one free of surface samples ended up to 2.56 s later than it had to, and the
-  // first figure came 7 to 12 s after a pickup on the tester's phone (1 Dec 2026). Now the window being built is dropped when a
-  // pickup begins (it holds surface samples and could not count), so the first one ends 5.12 s later; if by the time the phone
-  // is first 'still' more of the lift is in it than a window may hold (ELIGIBLE_FRAC), it is started again there.
-  const alignWindow = () => { segBuf = null; ctxBuf = null; if (occ) occ.align = true; };
+  // (v53 started the first window of a pickup with the pickup; taken out in v54. On 19 of the tester's real pickups the first
+  // figure came at 8.0 s against 8.5 s, because the hand takes ~3 s to settle, and the first window scored a little lower:
+  // ijepa/lift_window.py.)
   // ---------- pickups (occasions) and evidence chains ----------
   function ctxTick() {
     ctx = ctxClassify();
@@ -1222,12 +1238,12 @@
       surfaceSince = null; offSince = null;
       if (occ) { endOccasion(restT); restG = gravFast ? gravFast.slice() : null; }   // resting on a lap or cushion, or propped with no hand on it: not held; whoever lifts it next is a new pickup
       else if (!restG) restG = gravFast ? gravFast.slice() : null;
-      else if (ctx !== 'propped' && lifted()) { flatSince = wall; startOccasion(wall); alignWindow(); restG = null; }   // lifted, though still held level: a pickup (and the rest clock starts again)
+      else if (ctx !== 'propped' && lifted()) { flatSince = wall; startOccasion(wall); restG = null; }   // lifted, though still held level: a pickup (and the rest clock starts again)
     } else {
       surfaceSince = null;
       if (!occ) {
         if (offSince === null) offSince = wall;
-        if (!restG || lifted() || wall - offSince >= LIFT_WAIT_S * 1000) { startOccasion(wall); alignWindow(); restG = null; offSince = null; }
+        if (!restG || lifted() || wall - offSince >= LIFT_WAIT_S * 1000) { startOccasion(wall); restG = null; offSince = null; }
       }
     }
     if (occ && session.state === 'out' && !occ.pickDone && dataS(occ.startI) > PICKUP_S) { occ.pickDone = true; session.why = 'your models were not sure who picked it up'; }
@@ -1258,6 +1274,29 @@
   const dataS = i => (sampleIdx - i) / FS;
   let session = { state: 'out', lastFor: 0, lastForI: 0, why: '', by: '', anchorAt: 0, votes: {} }, sessLog = [];
   let ref = null;          // the session's reference: { snap, win, startI, fitting }
+  // v54: a retrained model is adopted only if it is not clearly worse than the one in use. Every Strong unlock teaches, and
+  // nothing checked what the teaching did: on 1 Dec 2026 a day of unusual pickups left the tester unrecognised. The measure
+  // is the model's own estimated error (equal error at four windows, the owner's pickups scored by models trained without
+  // their day against background people): GATE_EER above the model in use, or a calibration that could not be fitted, and the
+  // new model is set aside. Not applied to a young model, across a change of calibration method or background, when windows
+  // were taken away (Forget recent learning: the model must follow), or to Train now, which is the way to overrule it.
+  // Second measure (the one the owner feels): the share of the owner's established pickups the calibrated model recognises at
+  // four windows must not fall by more than GATE_OWN. Harness check (ijepa/calib_gate_test.mjs): the error against background
+  // people alone refused one of two retrainings on another person's holds; it cannot see what a different-source background hides.
+  // A refusal sets the newest enrolled day aside (quarDays: its windows stay stored but are not trained on) and trains again
+  // without it, so learning is not frozen by one unusual day; Setup can bring set-aside days back.
+  const GATE_EER = 0.08, GATE_OWN = 0.15, GATE_MIN_OCC = 8;
+  let refused = null, refusedN = 0, quarDays = [], gateRetry = false;
+  const dayIdx = t => Math.floor(t / 864e5), ownerT = () => quarDays.length ? owner.filter(r => !quarDays.includes(dayIdx(r.t))) : owner;
+  function refuseModel(cur, cand) {
+    if (!cur || !cur.calib || cur.eer4 == null || cur.calVer !== cand.calVer || cur.nOcc < GATE_MIN_OCC || cur.nBg !== cand.nBg || cand.nWin < cur.nWin) return '';
+    if (!cand.calib || cand.calKept) return 'its calibration could not be fitted (more score would have meant less evidence).';
+    // neither measure may trip on what one or two pickups can do to it: with n pickups behind it, a change under 2 / n is noise
+    // (harness, 1 Dec 2026: with the bare thresholds 5 of 46 owners had a retraining refused on 8 to 14 calibration pickups)
+    if (cand.eer4 != null && cand.eer4 > cur.eer4 + Math.max(GATE_EER, 2 / (cand.calOwn4 || 1))) return 'with the latest pickups the estimated error would go from ' + Math.round(100 * cur.eer4) + '% to ' + Math.round(100 * cand.eer4) + '%.';
+    if (cur.ownPass4 != null && cand.ownPass4 != null && cand.ownPass4 < cur.ownPass4 - Math.max(GATE_OWN, 2 / (cand.ownPassN || 1))) return 'your earlier pickups would be recognised less often (' + Math.round(100 * cur.ownPass4) + '% of them at four windows, down to ' + Math.round(100 * cand.ownPass4) + '%).';
+    return '';
+  }
   let policy = 'unlock';   // (the default since v46: motion alone has not been shown to keep another person out) after a put-down: 'models' decide who picked it up | 'unlock': Strong unlock at every pickup
   const anchored = () => !!model && session.anchorAt > 0 && nowMs() - session.anchorAt < ANCHOR_KEEP_S * 1000;
   const anchorH2 = () => Math.max(1, Math.round((ANCHOR_KEEP_S * 1000 - (nowMs() - session.anchorAt)) / 3600e3));
@@ -1389,7 +1428,7 @@
     if (ref && wall - session.lastFor > REF_KEEP_S * 1000) ref = null;   // the reference is too old to speak for anyone
     const judge = policy === 'models' && holder === 'owner' && anchored();   // the models judge this pickup
     occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, shadow: !!model && !judge, shadowDone: false, shadowBy: '', shadowS: null, strong: false, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, align: false, over: false, nIn: 0, ceilN: 0, hz: [], bz: [], held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
+      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, over: false, nIn: 0, ceilN: 0, hz: [], bz: [], held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
   }
   function endOccasion(wall) {
     if (!occ) return;
@@ -1465,7 +1504,7 @@
   function holdPrepare() {   // the owner's own holding scores, over the same holds the pair library uses
     holdNorm = null;
     if (!model) return;
-    const holds = groupOcc(owner).filter(o => o.f.length >= PAIR_MIN_WIN).sort((a, b) => b.t - a.t).slice(0, PAIR_MAX_HOLDS), hs = [];
+    const holds = groupOcc(ownerT()).filter(o => o.f.length >= PAIR_MIN_WIN).sort((a, b) => b.t - a.t).slice(0, PAIR_MAX_HOLDS), hs = [];
     for (const o of holds) { const step = Math.max(1, Math.floor(o.f.length / PAIR_NORM_WIN)); for (let i = 0; i < o.f.length; i += step) hs.push(score(model, o.f[i])); }
     if (hs.length < 8) return;
     const m = hs.reduce((x, y) => x + y, 0) / hs.length, sd = Math.sqrt(hs.reduce((x, y) => x + (y - m) ** 2, 0) / hs.length) + 1e-9;
@@ -1758,8 +1797,17 @@
         gaitModel = go; await DB.set('gaitModel', gaitModel);
       }
       if (!rd.ok) throw new Error('holding model not ready: needs ' + rd.why.join(', '));
-      const out = await runJob('train', { owner, bg, prev: model }, p => status('Training in the background: ' + p + '.'));
-      model = out;
+      const tOwner = ownerT();
+      const out = await runJob('train', { owner: tOwner, bg, prev: model }, p => status('Training in the background: ' + p + '.'));
+      const worse = manual ? '' : refuseModel(model, out);
+      if (worse) {   // v54: the model in use stays
+        refused = { at: nowMs(), why: worse, eer4: out.eer4, was: model.eer4 }; refusedN++; await DB.set('refused', refused);
+        const days = [...new Set(tOwner.map(r => dayIdx(r.t)))].sort((a, b) => b - a);
+        if (!gateRetry && days.length >= 3) { gateRetry = true; quarDays.push(days[0]); await DB.set('quarDays', quarDays); retrainPending = true; quarShow(); }   // once per chain: set the newest day aside and train without it
+        else gateRetry = false;
+        throw new Error('the retrained model was not adopted: ' + worse + ' Your model stays as it was' + (retrainPending ? '; the newest day\'s learning is set aside and training runs again without it' : '') + '. Setup: Train now adopts a new model whatever the check says');
+      }
+      model = out; refused = null; gateRetry = false; DB.set('refused', null);
       await DB.set('model', model);
       pairPrepare(); holdPrepare();
       status('Trained on ' + model.nWin + ' windows from ' + model.nOcc + ' pickups against ' + model.nBg + ' other people in ' +
@@ -1867,39 +1915,46 @@
     if (code != null) { ui.otherCode.value = code; DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]); }
     if (holder !== h) { holder = h; breakStream(); }
   }
-  function startTest() {
-    if (!model) { status('Run a test once the model is trained.'); return; }
-    const code = (prompt('Initials of the other person (they will hold the phone three times):', ui.otherCode.value) || '').trim();
-    if (!code) return;
-    const me = { who: 'owner' }, them = { who: 'other', code };
-    test = { rounds: [me, them, them, them, me], i: 0, armed: !occ, results: [], note: '', code };
+  // v54: two short tests in place of one. Each begins with an unlocked hold of ~25 s (it signs the owner in, teaches, and gives
+  // continuity the eight windows its reference needs: on 1 Dec 2026 two 15 s unlock holds left it with none), and every round
+  // starts from the table. 'me': three pickups without an unlock. 'other': the other person three times, then the owner once.
+  const TEST_TARGET = 10;   // windows asked for in a round (~25 s of still holding)
+  function startTest(kind) {
+    if (!model) { status('The tests need a trained model.'); return; }
+    let code = '';
+    if (kind === 'other') { code = (prompt('Initials of the other person:', ui.otherCode.value) || '').trim(); if (!code) return; }
+    const first = { who: 'owner', unlock: true }, me = { who: 'owner' }, them = { who: 'other', code };
+    test = { kind, rounds: kind === 'other' ? [first, them, them, them, me] : [first, me, me, me], i: 0, armed: !occ, results: [], note: '', code };
     if (test.armed) applyRound();
     ui.testRes.hidden = false; renderTest(); render();
   }
   function applyRound() { const r = test.rounds[test.i]; setHolder(r.who, r.who === 'other' ? r.code : null); }
-  function stopTest(msg) { if (test && test.results.length) lastTest = test; test = null; setHolder('owner'); status(msg); renderTest(); render(); }
+  function stopTest(msg) { if (test && test.results.length) { lastTest = test; lastTest.saveI = 0; } test = null; setHolder('owner'); status(msg); renderTest(); render(); }
   function testPickupEnded(o) {
     if (!test.armed) { test.armed = true; applyRound(); render(); return; }   // the pickup the test was started in does not count
-    if (o.elig < 2) { test.note = 'That hold was under 10 s still, so this round is repeated.'; render(); return; }
     const r = test.rounds[test.i], v = o.fused;
-    test.results.push({ round: test.i + 1, who: r.who === 'owner' ? (userName || 'owner') : r.code, owner: r.who === 'owner', held: Math.round(o.elig * HOP / FS),
+    if (r.unlock && !o.strong) { test.note = 'That pickup was not unlocked, so this round is repeated.'; render(); return; }
+    if (o.elig < 2) { test.note = 'That hold was under 10 s still, so this round is repeated.'; render(); return; }
+    test.results.push({ round: test.i + 1, who: r.who === 'owner' ? (userName || 'owner') : r.code, owner: r.who === 'owner', unlock: !!r.unlock, held: Math.round(o.elig * HOP / FS),
       evidence: v, verdict: v == null ? 'no score' : v >= DECIDE ? 'Hello' : v <= -DECIDE ? 'Impostor' : 'Not sure',
       idS: o.idAt != null ? Math.round((o.idAt - o.start) / 1000) : null, idVerdict: o.idVerdict || '',
-      out: outcome(o), right: (r.who === 'owner') === !!(o.modelIn || o.shadowBy) });   // right = the models would sign the owner in, and nobody else
+      out: outcome(o), right: r.unlock ? null : (r.who === 'owner') === !!(o.modelIn || o.shadowBy) });   // right = the models would sign the owner in, and nobody else
     test.note = ''; test.i++;
     if (test.i >= test.rounds.length) {
-      const t = test, ok = t.results.filter(x => x.right).length;
-      stopTest('Test finished: your models were right in ' + ok + ' of ' + t.results.length + ' rounds (they sign you in, and nobody else).');
+      const t = test, own = t.results.filter(x => x.owner && !x.unlock), oth = t.results.filter(x => !x.owner);
+      stopTest('Test finished. Without an unlock your models recognised you on ' + own.filter(x => x.right).length + ' of ' + own.length + ' pickup' + (own.length === 1 ? '' : 's') +
+        (oth.length ? ' and turned ' + t.code + ' away on ' + oth.filter(x => x.right).length + ' of ' + oth.length : '') + '. Put the phone down and save the four files.');
     } else { applyRound(); renderTest(); render(); }
   }
   function testStep() {
-    const r = test.rounds[test.i], n = test.rounds.length, name = r.who === 'owner' ? (userName || 'you') : r.code;
-    const head = 'Round ' + (test.i + 1) + ' of ' + n + ': ', heldS = occ ? Math.round(occ.elig * HOP / FS) : 0;
-    if (!test.armed) return { title: 'Put the phone down flat to begin', sub: 'The test starts with the phone on a table.' };
-    if (!occ) return { title: head + (r.who === 'owner' ? name + ' picks it up' : 'hand it to ' + name),
-      sub: (r.who === 'owner' ? 'No strong unlock: your models decide. ' : name + ' picks it up, no strong unlock: the page records whether your models would have signed them in (it never does). ') + 'Hold it and use it normally for 30 s (read, scroll; no walking), then put it down.' + (test.note ? ' ' + test.note : '') };
-    if (occ.elig >= HOLD_TARGET) return { title: head + 'done, put it down', sub: 'Put it down on a table; the next round follows a few seconds later.', prog: 1, progText: heldS + ' s in hand' };
-    return { title: head + name + ', use it normally…', sub: 'Sit or stand, the way you usually hold it: read or scroll.', prog: occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s in hand' };
+    const r = test.rounds[test.i], n = test.rounds.length, head = 'Round ' + (test.i + 1) + ' of ' + n + ': ', heldS = occ ? Math.round(occ.elig * HOP / FS) : 0, note = test.note ? ' ' + test.note : '';
+    if (!test.armed) return { title: 'Put the phone down flat to begin', sub: 'Every round starts from a table.' };
+    if (!occ) return r.unlock ? { title: head + 'pick it up and tap Strong unlock', sub: 'Then hold it as you normally do for 25 seconds and put it down flat. This shows your models the hold they should recognise next.' + note }
+      : r.who === 'owner' ? { title: head + 'pick it up, no unlock', sub: 'Hold it as you normally do for 25 seconds, then put it down flat. Your models decide on their own whether it is you.' + note }
+      : { title: head + r.code + ' picks it up from the table', sub: r.code + ' holds it like their own phone for 25 seconds, then puts it down flat. No unlock. Nothing ' + r.code + ' does is learned as you and ' + r.code + ' is never signed in: the page only records what your models would have done.' + note };
+    if (r.unlock && !occ.verified) return { title: head + 'tap Strong unlock', sub: 'Then keep holding it as you normally do.', btn: ['Strong unlock', strongUnlock], prog: occ.elig / TEST_TARGET, progText: heldS + ' of 25 s in hand' };
+    if (occ.elig >= TEST_TARGET) return { title: head + 'done, put it down flat', sub: 'The next round follows a few seconds after it is down.', prog: 1, progText: heldS + ' s in hand' };
+    return { title: head + (r.who === 'owner' ? 'keep holding it…' : r.code + ' keeps holding it…'), sub: 'Sitting or standing, the usual way: read or scroll. No walking.', prog: occ.elig / TEST_TARGET, progText: heldS + ' of 25 s in hand' };
   }
   function renderTest() {
     const t = test || lastTest;
@@ -1918,48 +1973,59 @@
   const HOLD_TARGET = 12;  // windows in hand asked for per pickup (~30 s at one window per 2.56 s)
   const SWIPE_TARGET = 5;  // or this many detected swipes
   let nextAction = null;
+  // v54: where the person is. Three stages, said in the small line above every instruction.
+  function stageText() {
+    if (test) return (test.kind === 'other' ? 'Test with ' + test.code : 'Test me') + ' · round ' + Math.min(test.i + 1, test.rounds.length) + ' of ' + test.rounds.length;
+    if (!running || measuring || calib.restS.length < REST_MIN_S || !cred || !bg.length) return 'Stage 1 of 3 · Set up';
+    if (!model || enrolledOcc() < MIN_OCC) return 'Stage 2 of 3 · Teach it your hold · ' + Math.min(enrolledOcc(), MIN_OCC) + ' of ' + MIN_OCC + ' unlocked pickups';
+    return 'Stage 3 of 3 · Use and test' + ((model.nDays || 1) < 4 ? ' · day ' + (model.nDays || 1) + ' of 4' : '');
+  }
+  // every instruction: the title is the one thing to do now, the line under it says why or what happens next (v54 rewrite)
   function nextStep() {
     const rd = readyToTrain(), heldS = occ ? Math.round(occ.elig * HOP / FS) : 0;
-    if (!running) return { title: 'Tap Start', sub: 'Starts the motion sensors. Keep this page on screen while you use it.' };
-    if (measuring) return { title: 'Starting…', sub: 'Measuring the sample rate, two seconds.' };
-    if (calib.restS.length < REST_MIN_S) return { title: 'Lay the phone flat on a table', sub: 'Screen up, on a hard surface, and do not touch it. This calibrates the sensors.',
+    if (!running) return { title: 'Tap Start', sub: 'Turns on the motion sensors. Keep this page open and on screen while you use the phone.' };
+    if (measuring) return { title: 'Starting…', sub: 'Measuring how fast the sensors report: two seconds.' };
+    if (calib.restS.length < REST_MIN_S) return { title: 'Lay the phone flat on a table', sub: 'Screen up, on a hard surface, hands off. Ten still seconds let the page measure the sensors.',
       prog: calib.restS.length / REST_MIN_S, progText: calib.restS.length + ' of ' + REST_MIN_S + ' s still' };
-    if (!cred) return { title: 'Register a passkey', sub: 'Face ID or Touch ID confirms it is you (Strong unlock). Your models learn only from pickups you unlock, and judge the pickups that follow.', btn: ['Register passkey', register] };
-    if (!bg.length) return { title: 'Load the background file', sub: "Other people's motion to compare you with: pick identity_background_oxford.json in Files.", btn: ['Load background', () => ui.bgFile.click()] };
+    if (!cred) return { title: 'Register a passkey', sub: 'Face ID or Touch ID is the Strong unlock: the one sure sign that it is you. The page learns only from pickups you unlock.', btn: ['Register passkey', register] };
+    if (!bg.length) return { title: 'Load the background file', sub: "It holds other people's motion, so the page can tell yours from theirs. In Files, pick identity_background_oxford.json.", btn: ['Load background', () => ui.bgFile.click()] };
     if (test) return testStep();
-    // training runs in the background and shows in the pill; the card stays on what the person should do now
-    if (holder === 'other') return !occ ? { title: 'Hand the phone to ' + (ui.otherCode.value.trim() || 'the other person'), sub: 'They pick it up, use it normally for 30 s, then put it down. No strong unlock. Select Owner when you take it back.' }
-      : { title: heldS >= 30 ? 'Done: put the phone down' : 'They use it normally…', sub: 'Recorded as someone else, for testing and as background.', prog: Math.min(1, occ.elig / HOLD_TARGET), progText: heldS + ' of 30 s in hand' };
+    if (!occ && lastTest && lastTest.saveI < 4) {   // v54: the four files of a test, one tap each (iOS allows one download per tap)
+      const i = lastTest.saveI, what = ['results', 'pickups', 'windows', 'samples'][i];
+      return { title: 'Save the test files: ' + (i + 1) + ' of 4', sub: 'Tap to save the ' + what + ' file; the button then moves to the next. Together they record the test. Picking the phone up skips this.',
+        btn: ['Save ' + what, () => { [saveTest, saveOccasions, saveWindows, saveSamples][i](); lastTest.saveI++; render(); }] };
+    }
+    if (holder === 'other') return !occ ? { title: (ui.otherCode.value.trim() || 'The other person') + ' picks the phone up from the table', sub: 'They hold it for 25 seconds and put it down flat. No unlock. Select Owner when you take it back.' }
+      : { title: heldS >= 25 ? 'Done: put the phone down flat' : 'They keep holding it…', sub: 'Recorded as someone else: never learned as you, never signed in.', prog: Math.min(1, occ.elig / TEST_TARGET), progText: heldS + ' of 25 s in hand' };
     const anchorH = anchored() ? Math.max(1, Math.round((ANCHOR_KEEP_S * 1000 - (nowMs() - session.anchorAt)) / 3600e3)) : 0;
-    if (!occ) return model && enrolledOcc() >= MIN_OCC ? { title: 'Pick the phone up and use it', sub: (policy !== 'models' ? 'Then tap Strong unlock: every pickup needs one (Setup: After a put-down).'
-        : anchorH ? 'Your models will judge who picked it up; your last Strong unlock covers the next ' + anchorH + ' h. If they do not recognise you within ' + PICKUP_S + ' s, tap Strong unlock.'
-        : 'Then tap Strong unlock: your models judge pickups only for 12 h after one.') + ' You are signed out when you put it down, or when the experts can no longer confirm you.' +
-        ((model.nDays || 1) < 4 ? ' It learns you faster from Strong unlocks in different situations (sofa, desk, standing) and on different days: ' + (model.nDays || 1) + ' of 4 days so far.' : '') }
-      : groupOcc(owner).length >= MIN_OCC && !rd.ok ? { title: 'Pick the phone up and hold it steadily', sub: 'Then tap Strong unlock. Before it can learn you it still needs ' + rd.why.join(', ') + '. Only steady in-hand seconds after a Strong unlock count.',
+    if (!occ) return model && enrolledOcc() >= MIN_OCC ? { title: 'Pick the phone up', sub: (policy !== 'models' ? 'Then tap Strong unlock. In this setting every pickup needs one.'
+        : anchorH ? 'Hold it as you normally do. Your models decide whether it is you; if they are not sure within ' + PICKUP_S + ' seconds, tap Strong unlock.'
+        : 'Then tap Strong unlock. Your models judge the pickups that follow for 12 hours.') +
+        ((model.nDays || 1) < 4 ? ' It gets better with unlocks on different days and in different places.' : '') }
+      : groupOcc(owner).length >= MIN_OCC && !rd.ok ? { title: 'Pick the phone up and hold it steadily', sub: 'Then tap Strong unlock. Before it can learn you it still needs ' + rd.why.join(', ') + '.',
           prog: Math.min(1, owner.length / MIN_WIN), progText: owner.length + ' of ' + MIN_WIN + ' still windows' }
-      : { title: 'Pick the phone up', sub: 'Then tap Strong unlock. Confirmed pickups so far: ' + groupOcc(owner).length + ' of ' + MIN_OCC + '.' };
-    if (!occ.verified && (!model || enrolledOcc() < MIN_OCC)) return { title: 'Tap Strong unlock', sub: 'Only pickups you confirm teach it who you are. Confirmed so far: ' + enrolledOcc() + ' of ' + MIN_OCC + '.', btn: ['Strong unlock', strongUnlock] };
+      : { title: 'Pick the phone up', sub: 'Then tap Strong unlock and hold it as you normally do for 25 seconds. Each unlocked pickup teaches it your hold.' };
+    if (!occ.verified && (!model || enrolledOcc() < MIN_OCC)) return { title: 'Tap Strong unlock', sub: 'Only pickups you unlock teach it who you are.', btn: ['Strong unlock', strongUnlock] };
     if (model && holder === 'owner') {   // the session model: nothing has to be 'completed'; say what state the pickup is in
       const learnS = Math.round((occ.enrolled + occ.gEnrolled) * HOP / FS);
-      if ((ctx === 'walk_held' || ctx === 'walk_swing') && session.state === 'in' && occ.verified) return { title: 'Signed in: walking', sub: (!bgWalk.length ? 'Walking is not set up: load identity_walk_background_hmog_v2.json (Setup).'
-        : 'Walk straight on with the phone held up: ' + Math.round(occ.gEnrolled * HOP / FS) + ' s of walking learned in this pickup.') + ' Walking has no vote yet, so while you walk you stay signed in for 2 minutes after the unlock and no longer.' };
-      if (session.state === 'check') return { title: 'Hold it as you normally do, or tap Strong unlock', sub: 'Something changed and your models are checking it is still you.', btn: ['Strong unlock', strongUnlock] };
-      if (session.state === 'in' && occ.verified) return { title: 'Signed in: use it normally', sub: 'Nothing more to do. This pickup is teaching your models (' + learnS + ' s learned so far). Put it down whenever you like; then pick it up again without unlocking to see whether your models recognise you.' };
-      if (session.state === 'in') return { title: 'Recognised by your models', sub: 'Signed in without a Strong unlock: ' + session.by + '. Nothing to do. (Optional: a Strong unlock would also make this pickup teach your models.)' };
-      if (!occ.pickDone) return { title: 'Hold it as you normally do', sub: 'Your models are judging who picked it up.' };
-      return { title: 'Tap Strong unlock', sub: (occ.judged ? 'Your models did not recognise this pickup' + (session.why ? ' (' + session.why + ')' : '') + '. A Strong unlock signs you in and teaches them this position.'
-        : policy === 'unlock' ? 'Every pickup needs a Strong unlock (Setup: After a put-down).' : 'A Strong unlock anchors things; after it your models judge the next pickups.'), btn: ['Strong unlock', strongUnlock] };
+      if ((ctx === 'walk_held' || ctx === 'walk_swing') && session.state === 'in' && occ.verified) return { title: 'Signed in: walking', sub: (!bgWalk.length ? 'Walking is not set up (Setup: load identity_walk_background_hmog_v2.json).'
+        : 'Walk straight on with the phone held up: ' + Math.round(occ.gEnrolled * HOP / FS) + ' s of walking learned.') + ' Walking cannot confirm you yet, so you stay signed in for 2 minutes after the unlock and no longer.' };
+      if (ctx === 'propped') return { title: 'No hand on the phone', sub: 'It reads as propped up, so this pickup ends. Pick it up to go on. (If it is in your hand, switch the no-hand rule off in Setup and tell the developer.)' };
+      if (session.state === 'check') return { title: 'Hold it as you normally do', sub: 'Something changed, and your models are checking that it is still you. A Strong unlock settles it at once.', btn: ['Strong unlock', strongUnlock] };
+      if (session.state === 'in' && occ.verified) return { title: 'Signed in', sub: (learnS < 20 ? 'Keep holding it as you normally do for about 25 seconds, so the page can learn this hold (' + learnS + ' s so far).' : 'This hold is learned (' + learnS + ' s).') + ' Then put it down flat whenever you like.' };
+      if (session.state === 'in') return { title: 'Recognised: signed in', sub: 'Signed in without an unlock (' + session.by + '). Nothing to do.' };
+      if (!occ.pickDone) return { title: 'Hold it as you normally do', sub: 'Your models are deciding whether it is you. That takes 15 to 25 seconds of steady holding.' };
+      return { title: 'Tap Strong unlock', sub: (occ.judged ? 'Your models did not recognise this pickup. An unlock signs you in and teaches them this hold.'
+        : policy === 'unlock' ? 'In this setting every pickup needs one.' : 'After an unlock your models judge the pickups that follow.'), btn: ['Strong unlock', strongUnlock] };
     }
     // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
     const sw = swipeModels ? occ.swSeen : 0, gw = bgWalk.length ? occ.gSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET, gw / HOLD_TARGET));
-    const progText = heldS + ' of 30 s in hand' + (swipeModels ? ' · ' + sw + ' swipe' + (sw === 1 ? '' : 's') : '') + (gw ? ' · ' + Math.round(gw * HOP / FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
-    if (prog >= 1) return { title: 'Done: put the phone down', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once you have put it down.' +
-      (model || !occ.verified ? '' : rd.ok ? ' Then it trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText };
+    const progText = heldS + ' of 30 s in hand' + (gw ? ' · ' + Math.round(gw * HOP / FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
+    if (prog >= 1) return { title: 'Done: put the phone down flat', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it is down.' +
+      (model || !occ.verified ? '' : rd.ok ? ' Then the model trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText };
     if (bgWalk.length && (ctx === 'walk_held' || ctx === 'walk_swing')) return { title: ctx === 'walk_swing' ? 'Walking: hold the phone up in front of you' : 'Walking: keep holding it up', sub: 'Walking is learned with the phone held up while you walk straight on. It is shown but does not count yet.', prog, progText };
-    if (swipeModels) return { title: 'Use it normally: scroll, swipe or just hold it', sub: 'Sitting, standing or walking with it held up. 30 s in hand, 5 swipes or 30 s walking completes it.', prog, progText };
     const still = ELIGIBLE.has(ctx);
-    return { title: still ? 'Hold it still…' : 'Hold it still (now: ' + (CTX_NAME[ctx] || 'moving').toLowerCase() + ')', sub: 'Sit or stand, read or scroll gently, no walking.',
-      prog, progText };
+    return { title: still ? 'Hold it as you normally do…' : 'Hold it steadier (now: ' + (CTX_NAME[ctx] || 'moving').toLowerCase() + ')', sub: 'Sitting or standing; read or scroll gently. No walking.', prog, progText };
   }
   ui.nextBtn.addEventListener('click', () => { if (nextAction) nextAction(); });
 
@@ -2148,7 +2214,7 @@
     ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
       (model ? ck(policy !== 'models' || anchored(), policy !== 'models' ? 'Unlock every pickup' : anchored() ? 'Models decide · unlock valid ' + anchorH2() + ' h' : 'Models decide · needs a Strong unlock') : '') +
       ck(mat.days >= IMPOSTOR_DAYS, 'Maturity ' + mat.days + 'd · ' + mat.angles + ' angles' + (mat.judged ? ' · ' + mat.rec + '/' + mat.judged + ' recognised' : '')) +
-      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (!model ? '' : model.nOcc >= 8 && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '% vs background' : ' · est. error after 8 pickups')) +
+      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (!model ? '' : model.nOcc >= 8 && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '% vs background' + (quarDays.length ? ' · ' + quarDays.length + ' day' + (quarDays.length > 1 ? 's' : '') + ' set aside' : refused ? ' · latest learning not adopted' : '') : ' · est. error after 8 pickups')) +
       ck(speedTier().name !== 'careful', policy === 'models' ? 'Sign-in ~13 to 18 s' : 'Evidence ~' + speedTier().secs + ' s') +
       (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '') +
       (bgWalk.length ? ck(!!gaitModel, gaitModel ? 'Walking' : 'Walking ' + Math.min(ownerWalk.length, MIN_WIN) + ' of ' + MIN_WIN) : '');
@@ -2176,7 +2242,9 @@
         : occ ? occ.swSeen + ' swipe(s) or scroll(s) this pickup' : 'Scores swipes and scrolls while the phone is in hand', !(occ && occ.swipe != null));
     ui.hOwner.setAttribute('aria-pressed', String(holder === 'owner')); ui.hOther.setAttribute('aria-pressed', String(holder === 'other'));
     ui.train.disabled = training || !readyToTrain().ok;
-    ui.testBtn.disabled = !running || measuring || !model; ui.testBtn.textContent = test ? 'Stop the test' : 'Run a test';
+    ui.testBtn.disabled = !running || measuring || !model; ui.testBtn.textContent = test ? 'Stop the test' : 'Test me';
+    { const o = document.getElementById('testOtherBtn'); o.disabled = ui.testBtn.disabled || !!test; o.hidden = !!test; }
+    document.getElementById('nextStage').textContent = stageText();
     ui.tapStart.hidden = running || !userName;
     ui.diag.textContent = 'Rate ' + (rateHz || '–') + '/s. Rest seconds ' + calib.restS.length + (calib.restS.length < REST_MIN_S ? ' (need ' + REST_MIN_S + ': lay the phone flat; nothing is scored before)' : '') +
       ', accel gain ' + calib.gain.toFixed(4) + ', gyro bias ' + calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (calib.accelSign > 0 ? '+' : '−') +
@@ -2275,7 +2343,8 @@
   ui.start.addEventListener('click', start);
   ui.unlock.addEventListener('click', strongUnlock);
   ui.hand.addEventListener('click', () => { breakStream('handed over'); render(); });
-  ui.testBtn.addEventListener('click', () => test ? stopTest('Test stopped.') : startTest());
+  ui.testBtn.addEventListener('click', () => test ? stopTest('Test stopped.') : startTest('me'));
+  document.getElementById('testOtherBtn').addEventListener('click', () => { if (!test) startTest('other'); });
   ui.testCsv.addEventListener('click', saveTest);
   readerSetup();
   ui.tapStart.addEventListener('click', () => { if (!running) start(); });
@@ -2293,6 +2362,7 @@
     owner = owner.filter(r => r.t < cut); ownerWalk = ownerWalk.filter(r => r.t < cut);
     await DB.deleteWins(r => (r.kind === 'owner' || r.kind === 'owner_walk') && r.t >= cut);
     const gone = n0 - owner.length, goneW = w0 - ownerWalk.length;
+    quarDays = quarDays.filter(d => owner.some(r => dayIdx(r.t) === d)); DB.set('quarDays', quarDays); quarShow();
     if (gone || goneW) { pairPrepare(); holdPrepare(); render(); train(false); }
     return { holding: gone, walking: goneW, left: owner.length };
   }
@@ -2304,6 +2374,10 @@
     if (!confirm('Forget ' + n + ' windows learned since ' + new Date(cut).toTimeString().slice(0, 5) + '? The model is trained again without them.')) return;
     const r = await forgetSince(cut); status('Forgot ' + (r.holding + r.walking) + ' windows; ' + r.left + ' holding windows are left. Training again.');
   });
+  const quarBtn = document.getElementById('quarBtn');
+  const quarShow = () => { quarBtn.disabled = !quarDays.length; quarBtn.textContent = quarDays.length ? quarDays.length + ' day' + (quarDays.length > 1 ? 's' : '') + ' of learning set aside: use ' + (quarDays.length > 1 ? 'them' : 'it') : 'No days set aside'; };
+  quarBtn.addEventListener('click', async () => { if (!quarDays.length || !confirm('Train on the set-aside day' + (quarDays.length > 1 ? 's' : '') + ' as well? The new model is adopted whatever the check says.')) return; quarDays = []; await DB.set('quarDays', quarDays); quarShow(); train(true); });
+  quarShow();
   const noHandBtn = document.getElementById('noHandBtn');
   const noHandShow = () => { noHandBtn.textContent = 'No-hand rule: ' + (noHandOn ? 'on (experimental)' : 'off'); };
   noHandBtn.addEventListener('click', () => { noHandOn = !noHandOn; DB.set('noHand', noHandOn); noHandShow(); });
@@ -2316,6 +2390,13 @@
   ui.smpCsv.addEventListener('click', saveSamples);
   document.getElementById('m100CsvBtn').addEventListener('click', saveMotion100);
   ui.occCsv.addEventListener('click', saveOccasions);
+  // v54: everything the holding model is trained on from this phone (the owner's enrolled windows, and other people recorded
+  // here), so a change to the training can be tried on the real thing before it goes live. Saved only when the button is tapped.
+  document.getElementById('enrolCsvBtn').addEventListener('click', () => {
+    const head = ['kind', 'person', 'occasion', 't_ms', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)].join(',');
+    const line = (kind, r) => [kind, r.person, r.occ, Math.round(r.t), ...Array.from(r.f, v => v.toPrecision(7))].join(',');
+    download('identity_v' + VERSION + '_enrolled_' + stamp() + '.csv', [head, ...owner.map(r => line('owner', r)), ...bg.filter(r => r.src === 'this phone').map(r => line('other', r))]);
+  });
   ui.swCsv.addEventListener('click', saveSwipes);
   ui.delOwner.addEventListener('click', async () => { if (!confirm('Delete your enrolled windows, the model and the pickup history from this phone?')) return;
     await DB.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe' || r.kind === 'owner_walk'); owner = []; ownerSw = []; ownerWalk = []; swModel = null; gaitModel = null; await DB.set('swModel', null); await DB.set('gaitModel', null); model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
@@ -2344,6 +2425,7 @@
       const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr, pol, pm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef'), DB.get('policy'), DB.get('pairModel')]);
       policy = pol === 'models' ? 'models' : 'unlock'; policyShow();
       if (await DB.get('noHand') === false) noHandOn = false; noHandShow();
+      refused = await DB.get('refused') || null; quarDays = await DB.get('quarDays') || []; quarShow();
       bgNoiseRef = bnr || null; swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
       if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
@@ -2400,7 +2482,7 @@
       render();
       return { ...lastVerdict, occ: occ ? occ.id : null, ctx, model: !!model, training, nOwner: owner.length, nOcc: groupOcc(owner).length,
         sess: session.state, pend: !!occ && session.state === 'out' && !occ.pickDone, busy: snapBusy > 0, hold: occ ? occ.hold : null, cont: occ ? occ.cont : null, gait: occ ? occ.gait : null, carry: occ ? occ.carry : null,
-        elig: occ ? occ.elig : 0, n: occ ? occ.n : 0, pairHolds: pairLib ? pairLib.n : 0, bg: bg.length, rest: calib.restS.length, running, measuring };
+        elig: occ ? occ.elig : 0, n: occ ? occ.n : 0, refusedN, quar: quarDays.length, eer4: model ? model.eer4 : null, ownPass4: model ? model.ownPass4 : null, calib: model ? model.calib : null, calOcc: model ? model.calOcc : null, pairHolds: pairLib ? pairLib.n : 0, bg: bg.length, rest: calib.restS.length, running, measuring };
     },
   };
 })();
