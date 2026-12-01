@@ -87,6 +87,7 @@
   .mini { position: relative; height: 5px; background: var(--grid); border-radius: 3px; margin-top: 3px; }
   .mini::after { content: ""; position: absolute; left: 50%; top: -1px; bottom: -1px; width: 1px; background: var(--rule); }
   .mini i { position: absolute; top: 0; bottom: 0; border-radius: 3px; }
+  .contrib #unlockBtn, .contrib #testBtn, .contrib #testOtherBtn, .contrib #readBtn, .contrib #moe, .contrib #checks { display: none; }
   .trk .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
   .trk4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 3px 0 2px; }
   .slot { border: 1px solid var(--grid); border-radius: 5px; padding: 4px 6px; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
@@ -272,6 +273,7 @@
     <button class="secondary" id="noHandBtn">No-hand rule: on (experimental)</button>
   </div>
   <input type="file" id="bgFile" accept=".json,.csv,application/json,text/csv" multiple hidden>
+  <p class="note">To add someone to your background: send them this page's address with ?contribute on the end. On their own phone it asks only for their initials and four 30-second holds, and saves two files. Load the windows file they send back with Load background.</p>
   <p class="diag" id="diag"></p>
   <p class="diag" id="dataDiag"></p>
   <div class="row">
@@ -290,7 +292,7 @@
 
 <script>
 (() => {
-  const VERSION = 55;
+  const VERSION = 56;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -965,6 +967,14 @@
   // red-team harness (ijepa/redteam_*.py + scratch driver): with ?harness in the URL the page's clock and motion input are
   // driven by window.__H, so simulated pickups run through this exact code faster than real time. Off in normal use.
   const HARNESS = /[?&]harness\b/.test(location.search);
+  // v56: recording for someone else's background. Opened with ?contribute the page asks for nothing but initials, a flat
+  // rest and four holds, and saves the windows (what Load background reads on the other phone) and the raw samples. No
+  // passkey, no background file, no model, nothing learned. Why: the background on a phone has been people recorded
+  // elsewhere on other phones, and a model taught against them partly learns the recording, not the person (1 Dec 2026,
+  // ijepa/moe_candidates: strangers on the owner's phone accepted about 56% of the time with the Oxford background, about
+  // 2% with a background from the owner's own source). People recorded through this page are the matching background.
+  const CONTRIB = /[?&]contribute\b/.test(location.search), CONTRIB_HOLDS = 4;
+  let contrib = { holds: 0, saved: 0 };
   let hClock = null, lastVerdict = { ch: null, cur: null, prior: 0 };
   function nowMs() { return hClock !== null ? hClock : Date.now(); }
   let holder = 'owner';
@@ -1460,6 +1470,7 @@
     const ended = occ;
     occ = null;
     if (test) testPickupEnded(ended);
+    if (CONTRIB && ended.elig >= 8) contrib.holds++;   // a hold of 20 s or more of still windows counts
     renderTable();
     if (learned) train(false);
   }
@@ -1899,7 +1910,7 @@
     ui.testRes.hidden = false; renderTest(); render();
   }
   function applyRound() { const r = test.rounds[test.i]; setHolder(r.who, r.who === 'other' ? r.code : null); }
-  function stopTest(msg) { if (test && test.results.length) { lastTest = test; lastTest.saveI = 0; } test = null; setHolder('owner'); status(msg); renderTest(); render(); }
+  function stopTest(msg) { if (test && test.results.length) { lastTest = test; lastTest.saveI = 0; lastTest.endAt = nowMs(); } test = null; setHolder('owner'); status(msg); renderTest(); render(); }
   function testPickupEnded(o) {
     if (!test.armed) { test.armed = true; applyRound(); render(); return; }   // the pickup the test was started in does not count
     const r = test.rounds[test.i], v = o.fused;
@@ -1945,6 +1956,7 @@
   let nextAction = null;
   // v54: where the person is. Three stages, said in the small line above every instruction.
   function stageText() {
+    if (CONTRIB) return 'Recording for someone else' + (running && !measuring && calib.restS.length >= REST_MIN_S ? ' · hold ' + Math.min(contrib.holds + 1, CONTRIB_HOLDS) + ' of ' + CONTRIB_HOLDS : ' · set up');
     if (test) return (test.kind === 'other' ? 'Test with ' + test.code : 'Test me') + ' · round ' + Math.min(test.i + 1, test.rounds.length) + ' of ' + test.rounds.length;
     if (!running || measuring || calib.restS.length < REST_MIN_S || !cred || !bg.length) return 'Stage 1 of 3 · Set up';
     if (!model || enrolledOcc() < MIN_OCC) return 'Stage 2 of 3 · Teach it your hold · ' + Math.min(enrolledOcc(), MIN_OCC) + ' of ' + MIN_OCC + ' unlocked pickups';
@@ -1957,12 +1969,24 @@
     if (measuring) return { title: 'Starting…', sub: 'Measuring how fast the sensors report: two seconds.' };
     if (calib.restS.length < REST_MIN_S) return { title: 'Lay the phone flat on a table', sub: 'Screen up, on a hard surface, hands off. Ten still seconds let the page measure the sensors.',
       prog: calib.restS.length / REST_MIN_S, progText: calib.restS.length + ' of ' + REST_MIN_S + ' s still' };
+    if (CONTRIB) {   // v56: four holds, then two files
+      if (contrib.holds >= CONTRIB_HOLDS) {   // shown whether or not the phone is in the hand: people pick it up to tap
+        if (contrib.saved >= 2) return { title: 'Thank you: all done', sub: 'Send the two saved files to the person who asked you. You can close this page.' };
+        const what = ['windows', 'samples'][contrib.saved];
+        return { title: 'Save your recording: ' + (contrib.saved + 1) + ' of 2', sub: 'Tap to save the ' + what + ' file; the button then moves to the next. Nothing has been sent anywhere: these two files are the whole recording.',
+          btn: ['Save ' + what, () => { [saveWindows, saveSamples][contrib.saved](); contrib.saved++; render(); }] };
+      }
+      const k = Math.min(contrib.holds + 1, CONTRIB_HOLDS), how = k <= 2 ? 'sitting' : 'standing';
+      if (!occ) return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': pick the phone up', sub: 'Hold it ' + how + ', the way you normally do when you read on it, for 30 seconds. Then put it down flat on the table.' };
+      if (occ.elig >= HOLD_TARGET) return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': done, put it down flat', sub: 'The next hold follows a few seconds after it is down.', prog: 1, progText: heldS + ' s in hand' };
+      return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': keep holding it…', sub: 'Read or scroll gently; no walking, and try not to scroll this page.', prog: occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s in hand' };
+    }
     if (!cred) return { title: 'Register a passkey', sub: 'Face ID or Touch ID is the Strong unlock: the one sure sign that it is you. The page learns only from pickups you unlock.', btn: ['Register passkey', register] };
     if (!bg.length) return { title: 'Load the background file', sub: "It holds other people's motion, so the page can tell yours from theirs. In Files, pick identity_background_oxford.json.", btn: ['Load background', () => ui.bgFile.click()] };
     if (test) return testStep();
-    if (!occ && lastTest && lastTest.saveI < 4) {   // v54: the four files of a test, one tap each (iOS allows one download per tap)
+    if (lastTest && lastTest.saveI < 4 && nowMs() - lastTest.endAt < 600e3) {   // the four files of a test, one tap each (iOS allows one download per tap); v56: it stays when the phone is picked up (in v54 picking it up to tap hid it), for ten minutes
       const i = lastTest.saveI, what = ['results', 'pickups', 'windows', 'samples'][i];
-      return { title: 'Save the test files: ' + (i + 1) + ' of 4', sub: 'Tap to save the ' + what + ' file; the button then moves to the next. Together they record the test. Picking the phone up skips this.',
+      return { title: 'Save the test files: ' + (i + 1) + ' of 4', sub: 'Tap to save the ' + what + ' file; the button then moves to the next. Together they record the test. (This card goes away after the fourth file, or in ten minutes.)',
         btn: ['Save ' + what, () => { [saveTest, saveOccasions, saveWindows, saveSamples][i](); lastTest.saveI++; render(); }] };
     }
     if (holder === 'other') return !occ ? { title: (ui.otherCode.value.trim() || 'The other person') + ' picks the phone up from the table', sub: 'They hold it for 25 seconds and put it down flat. No unlock. Select Owner when you take it back.' }
@@ -2175,6 +2199,7 @@
     renderMoE(ch, sIn ? 'Hello' : sChk || sPend ? 'Checking' : occ && model ? 'Locked' : null);
     renderReader(title);
     const ns = nextStep();
+    if (CONTRIB) { ui.verdict.textContent = 'Recording for someone else'; ui.banner.style.background = '#5E6B7C'; ui.verdictSub.textContent = 'Only how the phone moves while you hold it is recorded. Nothing is sent anywhere: you save two files and pass them on yourself.'; }
     ui.nextTitle.textContent = ns.title;
     ui.nextSub.textContent = (ns.progText ? ns.progText + '. ' : '') + (ns.sub || '');
     ui.nextProg.hidden = ns.prog == null; if (ns.prog != null) ui.nextBar.style.width = Math.round(100 * ns.prog) + '%';
@@ -2251,7 +2276,7 @@
   function saveWindows() {
     const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'verified', 'enrolled',
       'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
-    download('identity_v' + VERSION + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
+    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (ui.ownerCode.value.trim() || 'guest') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
       r.holder, r.person, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
@@ -2270,7 +2295,7 @@
     download('identity_v' + VERSION + '_motion100_' + stamp() + '.csv', ['t_s,ax,ay,az,gx,gy,gz,context,reading,touching', ...rows]);
   }
   function saveSamples() {
-    download('identity_v' + VERSION + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context',
+    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (ui.ownerCode.value.trim() || 'guest') : '') + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context',
       ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8]].join(','))]);
   }
   function saveOccasions() {
@@ -2385,6 +2410,11 @@
     render();
   }
   ui.signBtn.addEventListener('click', signIn);
+  if (CONTRIB) {   // v56: the same page, stripped to a recording
+    document.body.classList.add('contrib');
+    document.querySelector('#signin .card b').textContent = 'Record your hold'; ui.nameIn.placeholder = 'Your initials'; ui.signBtn.textContent = 'Continue';
+    document.querySelector('#signin .card span').textContent = 'Type your initials: they label your recording, and nothing else about you is kept. The page records how the phone moves while you hold it, about four minutes in all.';
+  }
   ui.nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') signIn(); });
   ui.signOut.addEventListener('click', () => { userName = ''; DB.set('name', ''); ui.nameIn.value = ''; ui.signin.hidden = false; render(); });
 
