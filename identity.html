@@ -267,11 +267,13 @@
     <button class="secondary" id="bgBtn">Load background</button>
     <button class="secondary" id="trainBtn" disabled>Train now</button>
     <button class="secondary" id="policyBtn">After a put-down: Strong unlock every pickup</button>
+    <button class="secondary" id="noHandBtn">No-hand rule: on (experimental)</button>
   </div>
   <input type="file" id="bgFile" accept=".json,.csv,application/json,text/csv" multiple hidden>
   <p class="diag" id="diag"></p>
   <p class="diag" id="dataDiag"></p>
   <div class="row">
+    <button class="secondary" id="forgetBtn">Forget recent learning</button>
     <button class="secondary" id="delOwnerBtn">Delete owner data</button>
     <button class="secondary" id="delBgBtn">Delete background</button>
     <button class="secondary" id="signOutBtn">Change name</button>
@@ -280,12 +282,12 @@
 
 <details>
   <summary>How it works</summary>
-  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in; a pickup in which the session comes to doubt who is holding the phone stops teaching the models, and its last four windows are discarded. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept across put-downs for 10 minutes after an expert last spoke for you, and taken again at each Strong unlock and when your holding model signs you in after a put-down. It can speak for you, never against: a new position looks the same as a new person. Same-person check (silent, v47): when a pair model is loaded (Setup: Load background), each held window is also compared with the mean of each of your enrolled holds by a model trained to tell two holds of one person from holds of two people; the best match is saved with the windows. It has no vote yet. Ceiling (v50): when the last three holding scores average more than 2.5 spreads above your enrolled average, the hold is steadier than any you enrolled (a phone propped up with no hand on it scored that way): the holding model does not count or vouch for it, and the pickup stops teaching. Track record (v48; shown in the live panel as the Pickup record from v49; no vote): each pickup's holding scores (its first six windows, two at least) are averaged, and the last three pickups by the same holder since your last Strong unlock are averaged again and saved with the pickups. Separate pickups are fresh looks at the holder, so three say more than one; it cannot speak for a single pickup. It has no vote yet. Evidence: window scores become a figure on a log scale (+2.3 or more counts as a vote for you, −2.3 or less as a vote against) through a calibration that leaves out a whole day of yours at a time (a pickup, while there is one day) and takes the background people as everyone else. It is not the odds against a real person holding your phone: someone recorded the way you are looks more like you than the background people do. One window can show at most 1.5, 20 s about 4, one expert at most 4.2. Sessions: a Strong unlock signs you in. While you are signed in, continuity has the final say: as long as your hold matches the reference you stay signed in. When it stops matching, the page shows checking and your long-term models cannot vouch for you (they are not yet proven against other people on a phone); if the hold does not match again within 25 s you are signed out and need a Strong unlock. A long-term vote against you signs you out at once unless continuity still agrees, and putting the phone down always signs you out. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either every pickup needs a Strong unlock (the default); or, as an experiment, your models judge each new pickup for up to 27 s and sign you in if one of them votes for you (the holding model on its own needs six windows, about 18 s of still holding; the same hold as before the put-down needs three), for 12 hours after a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
+  <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in; a pickup in which the session comes to doubt who is holding the phone stops teaching the models, and its last four windows are discarded. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept across put-downs for 10 minutes after an expert last spoke for you, and taken again at each Strong unlock and when your holding model signs you in after a put-down. It can speak for you, never against: a new position looks the same as a new person. Same-person check (silent, v47): when a pair model is loaded (Setup: Load background), each held window is also compared with the mean of each of your enrolled holds by a model trained to tell two holds of one person from holds of two people; the best match is saved with the windows. It has no vote yet. No hand (v51, experimental, this phone only): when the fast rotation is small for the vibration there is and the slow rotation is almost nil for about five seconds, the phone is taken to be propped up with no hand on it; such windows are not scored or learned and the pickup ends after three seconds more. Setup has a switch for it, and a button that forgets what was learned in the last hours. Ceiling (v50): when the last three holding scores average more than 2.5 spreads above your enrolled average, the hold is steadier than any you enrolled (a phone propped up with no hand on it scored that way): the holding model does not count or vouch for it, and the pickup stops teaching. Track record (v48; shown in the live panel as the Pickup record from v49; no vote): each pickup's holding scores (its first six windows, two at least) are averaged, and the last three pickups by the same holder since your last Strong unlock are averaged again and saved with the pickups. Separate pickups are fresh looks at the holder, so three say more than one; it cannot speak for a single pickup. It has no vote yet. Evidence: window scores become a figure on a log scale (+2.3 or more counts as a vote for you, −2.3 or less as a vote against) through a calibration that leaves out a whole day of yours at a time (a pickup, while there is one day) and takes the background people as everyone else. It is not the odds against a real person holding your phone: someone recorded the way you are looks more like you than the background people do. One window can show at most 1.5, 20 s about 4, one expert at most 4.2. Sessions: a Strong unlock signs you in. While you are signed in, continuity has the final say: as long as your hold matches the reference you stay signed in. When it stops matching, the page shows checking and your long-term models cannot vouch for you (they are not yet proven against other people on a phone); if the hold does not match again within 25 s you are signed out and need a Strong unlock. A long-term vote against you signs you out at once unless continuity still agrees, and putting the phone down always signs you out. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either every pickup needs a Strong unlock (the default); or, as an experiment, your models judge each new pickup for up to 27 s and sign you in if one of them votes for you (the holding model on its own needs six windows, about 18 s of still holding; the same hold as before the put-down needs three), for 12 hours after a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
 </details>
 
 <script>
 (() => {
-  const VERSION = 50;
+  const VERSION = 51;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -309,6 +311,18 @@
   // read as flat and drifted its pickup to -5.7 (v31); seated H-MOG holding is that flat ~1% of the time (median person),
   // the owner's own in-hand recordings never. Flat for REST_END_S in a row = resting, which ends the pickup like a put-down.
   const ELIGIBLE = new Set(['still']), REST_END_S = 10;
+  // v51 (experimental): no hand on the phone. A hand turns the phone about a point close by; a car, or whatever a propped phone
+  // leans on, mostly shifts it. So the 4-12 Hz rotation per unit of 4-12 Hz vibration (deg/s per m/s^2, both averaged over 2 s)
+  // is high in a hand and low on a prop, and a prop has next to no slow (0.3-4 Hz) rotation. 1 Dec 2026, the tester's iPhone
+  // (ijepa/nohand_rule.py): with the ratio under NOHAND_RATIO and the slow rotation under NOHAND_SLOW deg/s, held through a
+  // NOHAND_TC running share, the rule read 'no hand' on 50 of 56, 38 of 38 and 33 of 32 s of three propped stretches in a car
+  // (firm prop moving, another moving, nearly still) and 14 of 42 s of a loose prop; on 0 of 74 s in the hand in that car and
+  // 3 of 713 s marked in hand at home. It is that one phone's rule: on the harness's H-MOG holds (another phone, typing) the
+  // same numbers read 'no hand' on a quarter of the seconds in a real hand, so it is off in the harness (?nohand turns it on)
+  // and can be switched off in Setup. 'propped' is not a context the holding expert scores, so such windows are not evidence
+  // and do not teach; after NOHAND_END_S of it the pickup ends, as lying flat does after REST_END_S. Handling (raw gyro spread
+  // above NOHAND_LIFT deg/s) clears it at once.
+  const NOHAND_RATIO = 13, NOHAND_SLOW = 2.5, NOHAND_TC = 4, NOHAND_END_S = 3, NOHAND_LIFT = 12;
   const ELIGIBLE_FRAC = 0.8;                                  // share of a window's context ticks that must be eligible
   const GAP_END_S = 15;                                       // a pause in motion data longer than this ends the pickup
   const PUTDOWN_S = 2;                                        // on a surface this long ends a pickup
@@ -431,7 +445,7 @@
   const STILL_GYRO_MAX = 2.0, SWING_LF = 2.5, WALK_MIN_LF = 0.7, WALK_HOLD = 2, MOVING_GYRO = 6, FLAT_ANGLE = 18, SWING_TILT = 7;
   const HELD_LF_MAX = 0.8;    // identity: in hand while movement (0.3-4 Hz) stays below this; seated H-MOG use: 95% below 0.72 m/s^2
   const CTX_NAME = { surface: 'On a surface', still: 'In hand', flat: 'Held flat', lying: 'Lying on back', moving: 'Hand moving',
-    walk_held: 'Walking', walk_swing: 'Walking, swinging', vehicle: 'Vehicle', none: '' };
+    walk_held: 'Walking', walk_swing: 'Walking, swinging', vehicle: 'Vehicle', propped: 'Propped, no hand', none: '' };
   const TICK = 12;   // samples per context tick (0.24 s)
 
   // ===== FEATURES-BEGIN: JS port of ijepa train.handcrafted (60) + hmog_grip.grip_feats 'nodev' (70); parity: ijepa/identity_parity.py =====
@@ -936,6 +950,7 @@
   let ctx = 'none', tickN = 0, tNow = 0, quietBuf = [], quiet = null, restG = null, offSince = null;
   // pickups
   let flatSince = null, occ = null, chain = null, surfaceSince = null, lastPutDown = null, history = [], training = false;
+  let noHandOn = !HARNESS || /[?&]nohand\b/.test(location.search), noHand = false, nhEma = 0, propSince = null;   // v51: the no-hand rule
 
   // ---------- capture: devicemotion -> 50 Hz grid in the training convention ----------
   function onMotion(e) {
@@ -1094,8 +1109,8 @@
   const run3 = (ch, v) => v.map((x, i) => { let y = x; for (const b of ch[i]) y = b.run(y); return y; });
   const sq3 = v => v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
   function ctxReset() {
-    F = { lf: chain3(0.3, 4), a412: chain3(4, 12), g412: chain3(4, 12), step: [biquad('hp', 0.5, FS, 0.7071), biquad('lp', 3, FS, 0.7071)] };
-    ema = { lf: 0, g412: 0, a412: 0, lfF: 0, g412F: 0 }; grav = null; gravFast = null; tiltBuf = []; quietBuf = [];
+    F = { lf: chain3(0.3, 4), a412: chain3(4, 12), g412: chain3(4, 12), gSlow: chain3(0.3, 4), step: [biquad('hp', 0.5, FS, 0.7071), biquad('lp', 3, FS, 0.7071)] };
+    ema = { lf: 0, g412: 0, a412: 0, lfF: 0, g412F: 0, g412S: 0, a412S: 0, gSlow: 0 }; noHand = false; nhEma = 0; grav = null; gravFast = null; tiltBuf = []; quietBuf = [];
     stepS = { p1: 0, p2: 0, t1: 0, lastT: -10, peakEma: 0, times: [] }; lastWalkT = -10; lastSwingT = -10; lastCadence = 0; vehEma = 0; inVehicle = false; ctx = 'none';
   }
   function ctxSample(c, lin) {
@@ -1110,6 +1125,7 @@
     const lfv = run3(F.lf, la), a412 = run3(F.a412, la), g412 = run3(F.g412, gyr), k = 1 / FS;
     ema.lf += (sq3(lfv) - ema.lf) * k; ema.a412 += (sq3(a412) - ema.a412) * k; ema.g412 += (sq3(g412) - ema.g412) * k;
     const kF = 1 / (SURFACE_TC * FS); ema.lfF += (sq3(lfv) - ema.lfF) * kF; ema.g412F += (sq3(g412) - ema.g412F) * kF;
+    const kS = 1 / (2 * FS); ema.g412S += (sq3(g412) - ema.g412S) * kS; ema.a412S += (sq3(a412) - ema.a412S) * kS; ema.gSlow += (sq3(run3(F.gSlow, gyr)) - ema.gSlow) * kS;   // v51: the no-hand rule's 2 s averages
     let sv = Math.hypot(...la); for (const b of F.step) sv = b.run(sv);
     const thresh = Math.max(0.3, 0.3 * stepS.peakEma);
     if (stepS.p1 > stepS.p2 && stepS.p1 >= sv && stepS.p1 > thresh && (stepS.t1 - stepS.lastT) > 0.25) {
@@ -1152,10 +1168,17 @@
     // on a surface: the fast averages, so the bump of putting it down fades in ~1.5 s (a hand is never this quiet: the
     // steadiest 10% of seated H-MOG holding has ~0.9 deg/s of 4-12 Hz gyro, against the 0.2 limit)
     quiet = quietStat();
+    if (noHandOn) {   // v51: is a hand on it?
+      const rv = ema.a412S > 1e-9 ? Math.sqrt(ema.g412S / ema.a412S) : Infinity;
+      nhEma += ((rv < NOHAND_RATIO && Math.sqrt(ema.gSlow) < NOHAND_SLOW ? 1 : 0) - nhEma) * (TICK / FS / NOHAND_TC);
+      if (quiet && quiet[0] > NOHAND_LIFT) { nhEma = 0; noHand = false; }   // being handled
+      else if (!noHand && nhEma > 0.7) noHand = true; else if (noHand && nhEma < 0.3) noHand = false;
+    } else { noHand = false; nhEma = 0; }
     if ((quiet && quiet[0] < QUIET_GYRO && quiet[1] < QUIET_ACC) || (Math.sqrt(ema.lfF) < SURFACE_LF && Math.sqrt(ema.g412F) < SURFACE_TREMOR)) return 'surface';
     if (walking) return swinging ? 'walk_swing' : 'walk_held';
     if (lf > SWING_LF && swing > 5) return 'walk_swing';
     if (lf > HELD_LF_MAX) return 'moving';
+    if (noHand) return 'propped';
     if (tilt < FLAT_ANGLE) return gravFast[2] < 0 ? 'lying' : 'flat';
     return 'still';
   }
@@ -1168,7 +1191,9 @@
     // 'surface' every second or so for 25 s; each change restarted the other rule's clock, so no put-down was ever seen and the
     // session ended only when CHECK_S ran out.
     if (ctx === 'flat' || ctx === 'surface') { if (flatSince === null) flatSince = wall; } else flatSince = null;
-    const rested = flatSince !== null && wall - flatSince >= REST_END_S * 1000;
+    if (ctx === 'propped') { if (propSince === null) { propSince = wall; if (occ && occ.verified) enrolDoubt(); } } else propSince = null;   // v51: no hand on it. The rule takes ~12 s to see it after the phone is set down (its averages still hold the handling), so the windows learned meanwhile are taken back
+    const unheld = propSince !== null && wall - propSince >= NOHAND_END_S * 1000, restT = unheld ? propSince : flatSince;
+    const rested = unheld || (flatSince !== null && wall - flatSince >= REST_END_S * 1000);
     if (ctx === 'surface') {
       if (surfaceSince === null) surfaceSince = wall;
       if (occ && wall - surfaceSince >= PUTDOWN_S * 1000) endOccasion(surfaceSince);
@@ -1177,9 +1202,9 @@
       offSince = null;
     } else if (rested) {
       surfaceSince = null; offSince = null;
-      if (occ) { endOccasion(flatSince); restG = gravFast ? gravFast.slice() : null; }   // resting on a lap or cushion: not held; whoever lifts it next is a new pickup
+      if (occ) { endOccasion(restT); restG = gravFast ? gravFast.slice() : null; }   // resting on a lap or cushion, or propped with no hand on it: not held; whoever lifts it next is a new pickup
       else if (!restG) restG = gravFast ? gravFast.slice() : null;
-      else if (lifted()) { flatSince = wall; startOccasion(wall); restG = null; }   // lifted, though still held level: a pickup (and the rest clock starts again)
+      else if (ctx !== 'propped' && lifted()) { flatSince = wall; startOccasion(wall); restG = null; }   // lifted, though still held level: a pickup (and the rest clock starts again)
     } else {
       surfaceSince = null;
       if (!occ) {
@@ -1990,7 +2015,7 @@
     const box = document.getElementById('moe'); if (!box) return;
     box.classList.toggle('live', running && !measuring);
     document.getElementById('moeRate').textContent = running ? (measuring ? 'starting' : rateHz + '/s') : 'off';
-    const walking = ctx === 'walk_held' || ctx === 'walk_swing', inHand = !!occ && !walking && ctx !== 'surface' && ctx !== 'none';
+    const walking = ctx === 'walk_held' || ctx === 'walk_swing', inHand = !!occ && !walking && ctx !== 'surface' && ctx !== 'none' && ctx !== 'propped';
     document.getElementById('moeCtx').textContent = running ? (CTX_NAME[ctx] || '–') : '–';
     const routes = !running || !occ ? [] : walking ? (ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(ref && ref.snap ? ['continuity'] : []), ...(swipeModels ? ['swipes'] : [])] : [];
     document.getElementById('moeRoute').textContent = running ? 'routes to: ' + (routes.length ? routes.join(' · ') : 'none (' + (!occ ? 'not in hand' : walking ? 'arm swinging' : 'moving') + ')') : '';
@@ -2244,6 +2269,27 @@
   ui.bg.addEventListener('click', () => ui.bgFile.click());
   ui.bgFile.addEventListener('change', () => { importFiles([...ui.bgFile.files]).catch(err => status('Import failed: ' + err.message)); ui.bgFile.value = ''; });
   ui.train.addEventListener('click', () => train(true));
+  // v51: take back what was learned lately (a pickup that should not have taught: a phone propped up after an unlock, a car)
+  async function forgetSince(cut) {
+    const n0 = owner.length, w0 = ownerWalk.length;
+    owner = owner.filter(r => r.t < cut); ownerWalk = ownerWalk.filter(r => r.t < cut);
+    await DB.deleteWins(r => (r.kind === 'owner' || r.kind === 'owner_walk') && r.t >= cut);
+    const gone = n0 - owner.length, goneW = w0 - ownerWalk.length;
+    if (gone || goneW) { pairPrepare(); holdPrepare(); render(); train(false); }
+    return { holding: gone, walking: goneW, left: owner.length };
+  }
+  document.getElementById('forgetBtn').addEventListener('click', async () => {
+    const h = parseFloat(prompt('Forget what your holding and walking models learned in the last how many hours? (Other people recorded on this phone are kept.)', '2'));
+    if (!(h > 0)) return;
+    const cut = nowMs() - h * 3600e3, n = owner.filter(r => r.t >= cut).length + ownerWalk.filter(r => r.t >= cut).length;
+    if (!n) { status('Nothing was learned in the last ' + h + ' h.'); return; }
+    if (!confirm('Forget ' + n + ' windows learned since ' + new Date(cut).toTimeString().slice(0, 5) + '? The model is trained again without them.')) return;
+    const r = await forgetSince(cut); status('Forgot ' + (r.holding + r.walking) + ' windows; ' + r.left + ' holding windows are left. Training again.');
+  });
+  const noHandBtn = document.getElementById('noHandBtn');
+  const noHandShow = () => { noHandBtn.textContent = 'No-hand rule: ' + (noHandOn ? 'on (experimental)' : 'off'); };
+  noHandBtn.addEventListener('click', () => { noHandOn = !noHandOn; DB.set('noHand', noHandOn); noHandShow(); });
+  noHandShow();
   const policyBtn = document.getElementById('policyBtn');
   const policyShow = () => { policyBtn.textContent = 'After a put-down: ' + (policy === 'models' ? 'models decide (experimental)' : 'Strong unlock every pickup'); };
   policyBtn.addEventListener('click', () => { policy = policy === 'models' ? 'unlock' : 'models'; DB.set('policy', policy); policyShow();
@@ -2276,6 +2322,7 @@
     try {
       const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr, pol, pm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef'), DB.get('policy'), DB.get('pairModel')]);
       policy = pol === 'models' ? 'models' : 'unlock'; policyShow();
+      if (await DB.get('noHand') === false) noHandOn = false; noHandShow();
       bgNoiseRef = bnr || null; swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = nm || '';
       if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
@@ -2324,6 +2371,8 @@
     walkFeat(ch) { return { f: Array.from(WALK.features(ch)), turn: WALK.turn(ch) }; },
     walk() { return { model: !!gaitModel, nOwner: ownerWalk.length, bg: bgWalk.length, gait: occ ? occ.gait : null, seen: occ ? occ.gSeen : 0 }; },
     policy(p) { policy = p; },
+    forget(cut) { return forgetSince(cut); },
+    nohand() { return { on: noHandOn, flag: noHand, share: nhEma, ratio: ema.a412S > 1e-9 ? Math.sqrt(ema.g412S / ema.a412S) : null, slow: Math.sqrt(ema.gSlow) }; },
     sess() { return { state: session.state, why: session.why, votes: session.votes, log: sessLog.slice(-50) }; },
     async importUrl(url, name) { const t = await (await fetch(url)).text(); await importFiles([new File([t], name)]); },
     state() {
