@@ -75,6 +75,7 @@
   .moe.live .dot { background: var(--good); animation: beat 0.9s ease-in-out infinite; }
   @keyframes beat { 50% { transform: scale(1.5); opacity: 0.5; } }
   .experts4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .node.ex.like { margin-top: 6px; }
   .node.ex .v { font-size: 15px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
   .node.off { opacity: 0.35; }
   .node.learn { border-style: dashed; }
@@ -198,6 +199,7 @@
     <div class="node ex" id="exSwipe"><b>Swipes</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
     <div class="node ex" id="exWalk"><b>Walking</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
   </div>
+  <div class="node ex like" id="exLike"><b>Likeliness</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
   <div class="moe-bottom"><span class="arrow">▼</span>
     <div class="node fusion" id="moeFusion"><b>Votes</b><span id="moeFused"></span></div>
     <span class="arrow">▶</span>
@@ -271,10 +273,12 @@
     <button class="secondary" id="trainBtn" disabled>Train now</button>
     <button class="secondary" id="policyBtn">After a put-down: Strong unlock every pickup</button>
     <button class="secondary" id="noHandBtn">No-hand rule: on (experimental)</button>
+    <button class="secondary" id="likeBtn">Likeliness expert: on (experimental)</button>
   </div>
   <input type="file" id="bgFile" accept=".json,.csv,application/json,text/csv" multiple hidden>
   <p class="note">To add someone to your background: send them this page's address with ?contribute on the end. On their own phone it asks only for their initials and four 30-second holds, and saves two files. Load the windows file they send back with Load background.</p>
   <p class="note">This phone's label is <b id="phoneLbl">not set yet</b>. It is written into the name of every file saved here, and each row of a samples file says who was holding the phone and when, so a recording cannot lose track of whose it is or which phone made it.</p>
+  <p class="note">Likeliness expert (experimental): it asks whether a hold is like your own holds, using your enrolled pickups only. It never signs anyone in. When a pickup is unlike your holds, the holding model has no say and a Strong unlock is needed; expect that on roughly one of your own pickups in seven. It is there to catch what the holding model cannot: a phone that is steady because no hand is on it.</p>
   <p class="diag" id="diag"></p>
   <p class="diag" id="dataDiag"></p>
   <div class="row">
@@ -293,7 +297,7 @@
 
 <script>
 (() => {
-  const VERSION = 57;
+  const VERSION = 58;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -873,11 +877,63 @@
         nOcc: groupOcc(owner).length, nWin: owner.length, nBg: people.length, nDays, cvBy: byDay ? 'day' : 'pickup', calVer: 2, calOcc: occs.length, calDays: byDay ? calDays.length : 1, calKept, ownPass4, ownPassN: estab.length, calOwn4: hRows.filter(q => q.y && q.k === 4).length, trainedAt: Date.now(),
         trainMs: Date.now() - t0, fits, itersPerFit: fits ? iters / fits : 0, warm: !!warm };
     }
+    // v58 likeliness expert: how like the owner's own holds is this one? Built from the owner's enrolled windows alone, in the
+    // background's scale (each feature less the background mean, over its spread): k centres by k-means (k-means++ starts from
+    // the page's seeded generator, three starts, the tightest kept), and a limit, the q-th share point of the distances of the
+    // owner's own windows to the nearest centre, each measured with its pickup's fold left out of the fit (five folds of
+    // pickups in time order), so the limit describes pickups the centres have not seen. Distance: root mean square over the
+    // features. Pickups are thinned evenly to maxWin windows so the fit takes a fraction of a second on the phone.
+    function likeFit(owner, bg, opts) {
+      const o = Object.assign({ k: 2, q: 0.8, folds: 5, maxWin: 600, minOcc: 6, minWin: 40, seed: 7 }, opts || {});
+      if (!owner.length || bg.length < 100) return null;
+      const D = owner[0].f.length, mu = new Float64Array(D), sd = new Float64Array(D);
+      for (const r of bg) for (let j = 0; j < D; j++) mu[j] += r.f[j];
+      for (let j = 0; j < D; j++) mu[j] /= bg.length;
+      for (const r of bg) for (let j = 0; j < D; j++) { const d = r.f[j] - mu[j]; sd[j] += d * d; }
+      for (let j = 0; j < D; j++) sd[j] = Math.sqrt(sd[j] / bg.length) + 1e-9;
+      const occs = groupOcc(owner).sort((a, b) => a.t - b.t); if (occs.length < o.minOcc) return null;
+      const per = Math.max(1, Math.floor(o.maxWin / occs.length)), Z = [], g = [];
+      occs.forEach((oc, gi) => { const step = Math.max(1, Math.ceil(oc.f.length / per)); for (let i = 0; i < oc.f.length; i += step) { const z = new Float64Array(D), f = oc.f[i]; for (let j = 0; j < D; j++) z[j] = (f[j] - mu[j]) / sd[j]; Z.push(z); g.push(gi % o.folds); } });
+      if (Z.length < o.minWin) return null;
+      const d2 = (a, b) => { let t = 0; for (let j = 0; j < D; j++) { const d = a[j] - b[j]; t += d * d; } return t; };
+      const near = (z, C) => { let m = Infinity; for (const c of C) { const d = d2(z, c); if (d < m) m = d; } return m; };
+      const kmeans = (X, seed) => {
+        let best = null;
+        for (let rep = 0; rep < 3; rep++) {
+          const rnd = rng(seed + 101 * rep), C = [Float64Array.from(X[Math.floor(rnd() * X.length)])];
+          while (C.length < o.k) {   // k-means++: the next centre is drawn in proportion to squared distance from those chosen
+            const w = X.map(x => near(x, C)), tot = w.reduce((a, b) => a + b, 0); let u = rnd() * tot, i = 0;
+            while (i < X.length - 1 && (u -= w[i]) > 0) i++;
+            C.push(Float64Array.from(X[i]));
+          }
+          const lab = new Int32Array(X.length).fill(-1); let inertia = 0;
+          for (let it = 0; it < 40; it++) {
+            let moved = 0; inertia = 0;
+            for (let i = 0; i < X.length; i++) { let b = 0, m = Infinity; for (let c = 0; c < C.length; c++) { const d = d2(X[i], C[c]); if (d < m) { m = d; b = c; } } if (lab[i] !== b) { lab[i] = b; moved++; } inertia += m; }
+            if (!moved) break;
+            for (let c = 0; c < C.length; c++) { const t = new Float64Array(D); let n = 0; for (let i = 0; i < X.length; i++) if (lab[i] === c) { n++; for (let j = 0; j < D; j++) t[j] += X[i][j]; } if (n) { for (let j = 0; j < D; j++) t[j] /= n; C[c] = t; } }
+          }
+          if (!best || inertia < best.inertia) best = { C, inertia };
+        }
+        return best.C;
+      };
+      const held = [];
+      for (let f = 0; f < o.folds; f++) {
+        const tr = Z.filter((_, i) => g[i] !== f); if (tr.length < 2 * o.k + 2 || tr.length === Z.length) continue;
+        const C = kmeans(tr, o.seed + f);
+        for (let i = 0; i < Z.length; i++) if (g[i] === f) held.push(Math.sqrt(near(Z[i], C) / D));
+      }
+      if (held.length < o.minWin / 2) return null;
+      held.sort((a, b) => a - b);
+      const pos = o.q * (held.length - 1), lo = Math.floor(pos), lim = held[lo] + (pos - lo) * (held[Math.min(held.length - 1, lo + 1)] - held[lo]);
+      return { k: o.k, q: o.q, D, mu, sd, c: kmeans(Z, o.seed + 99), lim, n: Z.length, nOcc: occs.length };
+    }
+    function likeDist(L, f) { let m = Infinity; for (const c of L.c) { let t = 0; for (let j = 0; j < L.D; j++) { const d = (f[j] - L.mu[j]) / L.sd[j] - c[j]; t += d * d; } if (t < m) m = t; } return Math.sqrt(m / L.D); }
     function trainSnapshot(pos, neg) { return trainPerson(pos, neg, null); }
-    return { rng, sample, score, llrOf, groupOcc, trainAll, trainSnapshot, trainPerson, spread, PER_OCC, SNAP_WIN, MAX_NEG };
+    return { rng, sample, score, llrOf, groupOcc, trainAll, trainSnapshot, trainPerson, likeFit, likeDist, spread, PER_OCC, SNAP_WIN, MAX_NEG };
   }
   const M = mathsLib();
-  const { rng, sample, score, llrOf, groupOcc, SNAP_WIN } = M;
+  const { rng, sample, score, llrOf, groupOcc, likeFit, likeDist, SNAP_WIN } = M;
   // familiarity (logged only, v33): a window's distance to the nearest enrolled window, in the holding model's standardised
   // features, against how far the owner's own pickups lie from his other pickups (95th percentile of those distances). For
   // deciding on a guard: did the pinch and other unusual holds lie further out than the owner's normal ones?
@@ -1396,7 +1452,7 @@
     const since = pending ? occ.start - 1 : Math.max(now - VOTE_SPAN_S * 1000, refOk && !contFor ? occ.changeAt : 0);
     const lt = (hist, mdl, minFor, ceil) => {
       const r = hist.filter(e => e.t > since && !e.over).map(e => e.s).slice(-SIT_WIN);   // windows above the ceiling are no one's evidence
-      if (!mdl || !mdl.calib || !r.length || (ceil && occ.over)) return 'unsure';
+      if (!mdl || !mdl.calib || !r.length || (ceil && (occ.over || occ.unlike))) return 'unsure';   // v58: nor while the hold is unlike the owner's own
       const l = llrB(mdl.calib, mean(r), r.length);
       return l >= DECIDE && r.length >= (minFor || 1) ? 'for' : l <= -DECIDE && (mdl.nDays || 1) >= IMPOSTOR_DAYS ? 'against' : 'unsure';
     };
@@ -1452,7 +1508,7 @@
     if (ref && wall - session.lastFor > REF_KEEP_S * 1000) ref = null;   // the reference is too old to speak for anyone
     const judge = policy === 'models' && holder === 'owner' && anchored();   // the models judge this pickup
     occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, shadow: !!model && !judge, shadowDone: false, shadowBy: '', shadowS: null, strong: false, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, over: false, nIn: 0, ceilN: 0, hz: [], held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
+      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, lkHist: [], unlike: false, unlikeN: 0, over: false, nIn: 0, ceilN: 0, hz: [], held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
   }
   function endOccasion(wall) {
     if (!occ) return;
@@ -1460,7 +1516,7 @@
     if (session.state !== 'out') sessSet('out', 'put down');
     chain.done += occ.fused || 0; chain.n++;
     const row = { id: occ.id, start: occ.start, held: occ.held, n: occ.n, holder: occ.holder, person: occ.person, verified: occ.verified,
-      hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled, swipes: occ.swSeen, swipe: occ.swipe, walkWin: occ.gSeen, gait: occ.gait,
+      hold: occ.hold, cont: occ.cont, fused: occ.fused, chain: chain.done, enrolled: occ.enrolled, unlikeN: occ.unlikeN || 0, swipes: occ.swSeen, swipe: occ.swipe, walkWin: occ.gSeen, gait: occ.gait,
       idS: occ.idAt != null ? Math.round((occ.idAt - occ.start) / 1000) : null, idVerdict: occ.idVerdict || '', judged: !!occ.judged, modelIn: occ.modelIn || '', strong: !!occ.strong, out: outcome(occ), wouldIn: !!(occ.modelIn || occ.shadowBy) };
     {   // track record (silent): a Strong unlock starts it again; otherwise this pickup joins the run of pickups by the same holder
       const avg = a => a.reduce((x, y) => x + y, 0) / a.length, key = occ.holder === 'owner' ? 'owner' : occ.person;
@@ -1543,7 +1599,11 @@
           if (!was) for (const e of occ.hsHist.slice(-HOLD_CEIL_K, -1)) if (!e.over) { e.over = true; occ.sum -= e.s; occ.nIn--; occ.ceilN++; }   // the windows that led up to it
           he.over = true; occ.ceilN++; row.ceil = true; if (occ.verified) enrolDoubt();
         } else { occ.sum += row.hs; occ.nIn++; }
-        occ.hold = occ.over || !occ.nIn ? null : llrB(model.calib, occ.sum / occ.nIn, occ.nIn); fire('exHold', occ.hold); }
+        if (like) {   // v58: is this hold like the owner's own? (doubt only)
+          row.lk = likeDist(like, f); occ.lkHist.push(row.lk); if (occ.lkHist.length > LIKE_K) occ.lkHist.shift();
+          occ.unlike = occ.lkHist.length >= LIKE_MIN_K && likeMed(occ.lkHist) > like.lim; if (occ.unlike) { occ.unlikeN++; row.unlike = true; }
+        } else occ.unlike = false;
+        occ.hold = occ.over || occ.unlike || !occ.nIn ? null : llrB(model.calib, occ.sum / occ.nIn, occ.nIn); fire('exHold', occ.hold); }
       if (holdNorm && row.hs != null && occ.hz.length < TRACK_WIN) occ.hz.push((row.hs - holdNorm.mu) / holdNorm.sd);   // the track record's look at this pickup (silent)
       if (holder === 'owner' && session.state === 'in' && ref && !ref.snap && !ref.fitting && ref.win.length < SNAP_WIN) { ref.win.push(f); if (ref.win.length === SNAP_WIN) buildRef(ref); }
       else if (ref && ref.snap) { row.cs = score(ref.snap, f);   // someone else is scored against the reference too: it is what a stranger picking the phone up would meet
@@ -1607,6 +1667,22 @@
   // propped phone (a second prop on the same journey ran about 1.3 up), and it does not end the pickup: noticing that no
   // hand is on the phone is a separate rule, still to be built. One recording, one car.
   const HOLD_CEIL_Z = 2.5, HOLD_CEIL_K = 3;
+  // v58: a likeliness expert in the mixture (experimental; a switch in Setup; off in the harness unless ?likely). The holding
+  // model asks whether a hold is more like the owner than like other people, and so rewards steadiness: a phone propped with no
+  // hand on it outscores the owner. Likeliness asks a different question and needs no other people: is this hold like the
+  // owner's own? It can only raise doubt. While the median distance of the pickup's last LIKE_K windows lies beyond the limit
+  // (likeFit: two centres, the 80th share point of the owner's own held-out distances) the holding model does not vouch, as
+  // above the ceiling; a typical hold gives it no say, because most strangers' holds look typical too. Unlike the ceiling it
+  // does not stop the pickup teaching: unusual holds after a Strong unlock are the variety the model has to learn, and on the
+  // real enrolment learning the car and propped windows or not gave the same model (ijepa/cluster_quarantine.py).
+  // Evidence, 2 Dec 2026 (ijepa/likeliness_cost.py, likeliness_matched.py; this setting was picked after twelve were seen, so
+  // it is not confirmed): the tester's enrolment with each day held out, 8 of 54 own pickups doubted and both propped stretches
+  // in all four runs (two stretches, one car journey); harness, 92 owners, about 29% of an owner's later-session pickups
+  // doubted, and at an equal owner pass rate 7.7 points fewer strangers [3.8, 11.1] than a stricter holding bar.
+  const LIKE_K = 9, LIKE_MIN_K = 6;
+  let like = null, likeOn = !HARNESS || /[?&]likely\b/.test(location.search);
+  const likeMed = a => { const b = a.slice().sort((x, y) => x - y), h = b.length >> 1; return b.length % 2 ? b[h] : (b[h - 1] + b[h]) / 2; };
+  function likePrepare() { like = null; if (likeOn && model) like = likeFit(ownerT(), bg); }
   const ceilOver = hist => { if (!holdNorm || hist.length < HOLD_CEIL_K) return false; const r = hist.slice(-HOLD_CEIL_K); return (r.reduce((x, e) => x + e.s, 0) / r.length - holdNorm.mu) / holdNorm.sd > HOLD_CEIL_Z; };
   const llrB = (c, s, k) => { const ke = Math.min(k, SIT_WIN), v = llrOf(c, s, ke); if (v == null) return null; const b = Math.min(LLR_CAP, speedTier().a * Math.sqrt(ke)); return Math.max(-b, Math.min(b, v)); };
   // verdict speed: how much one window may say. A verdict (|evidence| >= 2.3) needs 2.3 / a squared windows; the first
@@ -1803,7 +1879,7 @@
       }
       model = out; refused = null; gateRetry = false; DB.set('refused', null);
       await DB.set('model', model);
-      holdPrepare();
+      holdPrepare(); likePrepare();
       status('Trained on ' + model.nWin + ' windows from ' + model.nOcc + ' pickups against ' + model.nBg + ' other people in ' +
         (model.trainMs / 1000).toFixed(1) + ' s (' + model.fits + ' fits, ' + model.itersPerFit.toFixed(1) + ' Newton steps each' + (model.warm ? ', warm start' : '') + ').' +
         (model.eer4 != null ? ' Estimated error at 20 s held, against the background people: ' + (100 * model.eer4).toFixed(1) + '% (equal error).' : '') + (model.calib ? '' : ' Calibration failed: too few pickups.') +
@@ -2105,7 +2181,7 @@
     const routes = !running || !occ ? [] : walking ? (ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(ref && ref.snap ? ['continuity'] : []), ...(swipeModels ? ['swipes'] : [])] : [];
     document.getElementById('moeRoute').textContent = running ? 'routes to: ' + (routes.length ? routes.join(' · ') : 'none (' + (!occ ? 'not in hand' : walking ? 'arm swinging' : 'moving') + ')') : '';
     const ex = [
-      ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC + ' pickups' : occ && occ.over ? 'over ceiling' : occ && occ.n ? occ.n + ' windows' : 'ready'],
+      ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC + ' pickups' : occ && occ.over ? 'over ceiling' : occ && occ.unlike ? 'unlike your holds' : occ && occ.n ? occ.n + ' windows' : 'ready'],
       ['exCont', !!(occ && ref && ref.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, ref ? (ref.snap ? (occ && occ.cn ? occ.cn + ' windows' : 'ready') : 'ref ' + ref.win.length + '/' + SNAP_WIN) : 'after unlock'],
       ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : (occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching') + (SWIPE_VOTES ? '' : ' · no vote')],
       ['exWalk', !!gaitModel, routes.includes('walking'), occ ? occ.gait : null, !bgWalk.length ? 'no background' : !gaitModel ? Math.min(ownerWalk.length, MIN_WIN) + '/' + MIN_WIN : (occ && occ.gSeen ? occ.gSeen + ' windows' : 'ready') + (WALK_VOTES ? '' : ' · no vote')],
@@ -2117,8 +2193,15 @@
       el.querySelector('.s').textContent = routed ? sub : 'gated off';
       miniBar(el, v);
     }
+    {   // v58: the likeliness expert. The figure is the pickup's median distance as a multiple of the limit: over 1.00 it doubts
+      const el = document.getElementById('exLike'), on = !!like && routes.includes('holding'), n = occ ? occ.lkHist.length : 0, r = on && n ? likeMed(occ.lkHist) / like.lim : null;
+      el.classList.toggle('off', !on); el.classList.toggle('on', on);
+      el.querySelector('.v').textContent = r == null ? '·' : r.toFixed(2) + '×';
+      el.querySelector('.s').textContent = !likeOn ? 'switched off' : !like ? 'needs a trained model' : !on ? 'gated off' : n < LIKE_MIN_K ? n + '/' + LIKE_MIN_K + ' windows · no say yet' : occ.unlike ? 'unlike your own holds: holding has no say' : 'like your own holds · no say';
+      miniBar(el, r == null ? null : (1 - r) * 12);
+    }
     const mv = session.votes || {}, mw = { for: 'for', against: 'against', unsure: 'not sure', abstain: 'no say' };
-    document.getElementById('moeFused').textContent = !occ ? 'no pickup' : occ.verified && session.state === 'in' && !occ.hsHist.length ? 'Strong unlock' : 'holding ' + mw[mv.hold || 'unsure'] + ' · continuity ' + mw[mv.cont || 'abstain'];
+    document.getElementById('moeFused').textContent = !occ ? 'no pickup' : occ.verified && session.state === 'in' && !occ.hsHist.length ? 'Strong unlock' : 'holding ' + mw[mv.hold || 'unsure'] + ' · continuity ' + mw[mv.cont || 'abstain'] + (like ? ' · likeliness ' + (occ.unlike ? 'doubts' : 'no say') : '');
     const t = label || (verdictLLR == null ? (model ? 'Not sure yet' : 'Learning') : verdictLLR >= DECIDE ? 'Hello' : verdictLLR <= -DECIDE ? 'Impostor' : 'Not sure');
     const vt = document.getElementById('moeVerdictT'); vt.textContent = t + (occ && occ.idAt != null ? ' · ' + Math.round((occ.idAt - occ.start) / 1000) + ' s' : '');
     vt.style.color = t === 'Hello' ? 'var(--good)' : t === 'Impostor' ? 'var(--mark)' : 'var(--ink)';
@@ -2191,7 +2274,7 @@
     else if (ch != null && ch <= -DECIDE) { title = 'Locked: this does not look like you'; col = '#C8462B'; }
     const odds = v => v >= 0 ? Math.min(9999, Math.exp(v)).toFixed(v > 4.6 ? 0 : 1) + ' to 1 for ' + who : Math.min(9999, Math.exp(-v)).toFixed(-v > 4.6 ? 0 : 1) + ' to 1 against';
     const voteWord = { for: 'for you', against: 'against', unsure: 'not sure', abstain: 'no say' }, sv = session.votes || {};
-    const votesText = 'Votes: continuity ' + voteWord[sv.cont || 'abstain'] + ', holding ' + voteWord[sv.hold || 'unsure'] + (gaitModel ? ', walking ' + voteWord[sv.walk || 'unsure'] : '') + '.';
+    const votesText = 'Votes: continuity ' + voteWord[sv.cont || 'abstain'] + ', holding ' + voteWord[sv.hold || 'unsure'] + (gaitModel ? ', walking ' + voteWord[sv.walk || 'unsure'] : '') + (like ? ', likeliness ' + (occ && occ.unlike ? 'doubts this hold' : 'no say') : '') + '.';
     // after a Strong unlock the greeting is the unlock's; say what the holding model itself makes of this pickup
     const holdSays = sv.hold === 'for' ? 'Your holding model recognises you too.' : sv.hold === 'against' ? 'Your holding model does not think this is you.'
       : !model ? 'You have no holding model yet.' : !occ || !occ.hsHist || !occ.hsHist.length ? 'Your holding model has not judged this pickup yet.' : 'Your holding model is not sure yet.';
@@ -2229,7 +2312,7 @@
     ui.rEnrol.textContent = occs.length;
     ui.rDays.textContent = new Set(owner.map(x => new Date(x.t).toDateString())).size;
     ui.rModel.textContent = training ? 'training' : model ? (model.eer4 != null ? (100 * model.eer4).toFixed(0) + '% EER' : 'trained') : 'none';
-    const hSub = !model ? 'Needs: ' + readyToTrain().why.join(', ') : occ && occ.n ? occ.n + ' window(s) in hand this pickup' + (occ.nIn ? ', mean score ' + (occ.sum / occ.nIn).toFixed(2) : '') + (occ.over ? '; over the ceiling (steadier than your holds): not counted' : occ.ceilN ? '; ' + occ.ceilN + ' over the ceiling, not counted' : '') : 'Waits for 5 s in hand';
+    const hSub = !model ? 'Needs: ' + readyToTrain().why.join(', ') : occ && occ.n ? occ.n + ' window(s) in hand this pickup' + (occ.nIn ? ', mean score ' + (occ.sum / occ.nIn).toFixed(2) : '') + (occ.unlike ? '; unlike your own holds, so holding has no say' : '') + (occ.over ? '; over the ceiling (steadier than your holds): not counted' : occ.ceilN ? '; ' + occ.ceilN + ' over the ceiling, not counted' : '') : 'Waits for 5 s in hand';
     const cSub = !occ || !ref ? 'Starts after a strong unlock; the reference is kept 10 min across put-downs' : !ref.snap ? 'Reference ' + ref.win.length + ' of ' + SNAP_WIN + ' windows' : occ.cont == null ? (model && model.ccalib ? 'Snapshot ready' : 'Snapshot ready, uncalibrated until trained') : occ.cn + ' window(s) against the snapshot';
     ui.experts.innerHTML =
       expertCard('Holding (grip, tilt, tremor)', occ ? occ.hold : null, hSub, !model) +
@@ -2283,9 +2366,9 @@
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   function saveWindows() {
     const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'phone', 'verified', 'enrolled',
-      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
+      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'unlike', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
     download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
-      r.holder, r.person, phoneId, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
+      r.holder, r.person, phoneId, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.unlike ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
   // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
@@ -2307,8 +2390,8 @@
       ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], Math.round(s[9]), s[10], String(s[11]).replace(/,/g, ';'), phoneId].join(','))]);
   }
   function saveOccasions() {
-    download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr,first_verdict,seconds_to_first_verdict,outcome,hold_z,track_n,track_z,ceiling_windows',
-      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe), h.walkWin || 0, num(h.gait), h.idVerdict || '', h.idS != null ? h.idS : '', (h.out || '').replace(/,/g, ';'), num(h.holdZ), h.trackN || 0, num(h.trackZ), h.ceilN || 0].join(','))]);
+    download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr,first_verdict,seconds_to_first_verdict,outcome,hold_z,track_n,track_z,ceiling_windows,unlike_windows',
+      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe), h.walkWin || 0, num(h.gait), h.idVerdict || '', h.idS != null ? h.idS : '', (h.out || '').replace(/,/g, ';'), num(h.holdZ), h.trackN || 0, num(h.trackZ), h.ceilN || 0, h.unlikeN || 0].join(','))]);
   }
 
   function saveSwipes() {   // one row per detected swipe or scroll: time, context, reading mode, detector peak, length, model score
@@ -2365,7 +2448,7 @@
     await DB.deleteWins(r => (r.kind === 'owner' || r.kind === 'owner_walk') && r.t >= cut);
     const gone = n0 - owner.length, goneW = w0 - ownerWalk.length;
     quarDays = quarDays.filter(d => owner.some(r => dayIdx(r.t) === d)); DB.set('quarDays', quarDays); quarShow();
-    if (gone || goneW) { holdPrepare(); render(); train(false); }
+    if (gone || goneW) { holdPrepare(); likePrepare(); render(); train(false); }
     return { holding: gone, walking: goneW, left: owner.length };
   }
   document.getElementById('forgetBtn').addEventListener('click', async () => {
@@ -2384,6 +2467,10 @@
   const noHandShow = () => { noHandBtn.textContent = 'No-hand rule: ' + (noHandOn ? 'on (experimental)' : 'off'); };
   noHandBtn.addEventListener('click', () => { noHandOn = !noHandOn; DB.set('noHand', noHandOn); noHandShow(); });
   noHandShow();
+  const likeBtn = document.getElementById('likeBtn');
+  const likeShow = () => { likeBtn.textContent = 'Likeliness expert: ' + (likeOn ? 'on (experimental)' : 'off'); };
+  likeBtn.addEventListener('click', () => { likeOn = !likeOn; DB.set('likeOn', likeOn); likeShow(); likePrepare(); render(); });
+  likeShow();
   const policyBtn = document.getElementById('policyBtn');
   const policyShow = () => { policyBtn.textContent = 'After a put-down: ' + (policy === 'models' ? 'models decide (experimental)' : 'Strong unlock every pickup'); };
   policyBtn.addEventListener('click', () => { policy = policy === 'models' ? 'unlock' : 'models'; DB.set('policy', policy); policyShow();
@@ -2436,6 +2523,7 @@
       const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr, pol, pm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef'), DB.get('policy'), DB.get('pairModel')]);
       policy = pol === 'models' ? 'models' : 'unlock'; policyShow();
       if (await DB.get('noHand') === false) noHandOn = false; noHandShow();
+      if (await DB.get('likeOn') === false) likeOn = false; likeShow();
       phoneId = await DB.get('phoneId') || '';   // v57: made once per phone (not from Math.random: the harness's noise uses that)
       if (!phoneId) { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; phoneId = 'ph' + Array.from(crypto.getRandomValues(new Uint8Array(4)), b => A[b % 32]).join(''); DB.set('phoneId', phoneId); }
       { const pl = document.getElementById('phoneLbl'); if (pl) pl.textContent = phoneId; }
@@ -2471,7 +2559,7 @@
       if (broken(swModel)) { swModel = null; DB.set('swModel', null); dropped.push('swipes'); }
       if (broken(gaitModel)) { gaitModel = null; DB.set('gaitModel', null); dropped.push('walking'); }
       if (dropped.length) { status('Broken ' + dropped.join(', ') + ' model dropped; retraining from your saved data.'); setTimeout(() => train(false), 500); }
-      holdPrepare();
+      holdPrepare(); likePrepare();
     } catch (err) { status('Storage unavailable: ' + err.message); }
     ui.signin.hidden = !!userName;
     renderTable(); render();
@@ -2489,6 +2577,8 @@
     walk() { return { model: !!gaitModel, nOwner: ownerWalk.length, bg: bgWalk.length, gait: occ ? occ.gait : null, seen: occ ? occ.gSeen : 0 }; },
     policy(p) { policy = p; },
     forget(cut) { return forgetSince(cut); },
+    likely(on) { likeOn = !!on; likePrepare(); return !!like; },
+    like() { return { on: likeOn, ready: !!like, lim: like ? like.lim : null, n: like ? like.n : 0, nOcc: like ? like.nOcc : 0, unlike: occ ? occ.unlike : null, dist: occ && occ.lkHist.length ? likeMed(occ.lkHist) : null }; },
     nohand() { return { on: noHandOn, flag: noHand, share: nhEma, ratio: ema.a412S > 1e-9 ? Math.sqrt(ema.g412S / ema.a412S) : null, slow: Math.sqrt(ema.gSlow) }; },
     sess() { return { state: session.state, why: session.why, votes: session.votes, log: sessLog.slice(-50) }; },
     async importUrl(url, name) { const t = await (await fetch(url)).text(); await importFiles([new File([t], name)]); },
