@@ -76,6 +76,7 @@
   @keyframes beat { 50% { transform: scale(1.5); opacity: 0.5; } }
   .experts4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
   .node.ex.like { margin-top: 6px; }
+  .node.ex.like .mini::after { left: var(--at, 20%); }   /* the mark where likeliness starts to doubt */
   .node.ex .v { font-size: 15px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
   .node.off { opacity: 0.35; }
   .node.learn { border-style: dashed; }
@@ -278,7 +279,7 @@
   <input type="file" id="bgFile" accept=".json,.csv,application/json,text/csv" multiple hidden>
   <p class="note">To add someone to your background: send them this page's address with ?contribute on the end. On their own phone it asks only for their initials and four 30-second holds, and saves two files. Load the windows file they send back with Load background.</p>
   <p class="note">This phone's label is <b id="phoneLbl">not set yet</b>. It is written into the name of every file saved here, and each row of a samples file says who was holding the phone and when, so a recording cannot lose track of whose it is or which phone made it.</p>
-  <p class="note">Likeliness expert (experimental): it asks whether a hold is like your own holds, using your enrolled pickups only. It never signs anyone in. When a pickup is unlike your holds, the holding model has no say and a Strong unlock is needed; expect that on roughly one of your own pickups in seven. It is there to catch what the holding model cannot: a phone that is steady because no hand is on it.</p>
+  <p class="note">Likeliness expert (experimental): it asks whether a hold is like your own holds, using your enrolled pickups only. Its figure is a percentage: how many of your own enrolled holds are less typical than this one, so higher is more like you, and it doubts under 20%. It never signs anyone in. When a pickup is unlike your holds, the holding model has no say and a Strong unlock is needed; expect that on roughly one of your own pickups in seven. It is there to catch what the holding model cannot: a phone that is steady because no hand is on it.</p>
   <p class="diag" id="diag"></p>
   <p class="diag" id="dataDiag"></p>
   <div class="row">
@@ -297,7 +298,7 @@
 
 <script>
 (() => {
-  const VERSION = 58;
+  const VERSION = 59;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -926,14 +927,17 @@
       if (held.length < o.minWin / 2) return null;
       held.sort((a, b) => a - b);
       const pos = o.q * (held.length - 1), lo = Math.floor(pos), lim = held[lo] + (pos - lo) * (held[Math.min(held.length - 1, lo + 1)] - held[lo]);
-      return { k: o.k, q: o.q, D, mu, sd, c: kmeans(Z, o.seed + 99), lim, n: Z.length, nOcc: occs.length };
+      return { k: o.k, q: o.q, D, mu, sd, c: kmeans(Z, o.seed + 99), lim, held, n: Z.length, nOcc: occs.length };
     }
     function likeDist(L, f) { let m = Infinity; for (const c of L.c) { let t = 0; for (let j = 0; j < L.D; j++) { const d = (f[j] - L.mu[j]) / L.sd[j] - c[j]; t += d * d; } if (t < m) m = t; } return Math.sqrt(m / L.D); }
+    // v59: where a distance sits among the owner's own held-out windows, as the share of them that lie FURTHER out: 100 is the
+    // most typical hold, 0 is further out than any of them, and the limit sits at 100 * (1 - q). This is the figure shown.
+    function likePct(L, d) { let lo = 0, hi = L.held.length; while (lo < hi) { const m = (lo + hi) >> 1; if (L.held[m] <= d) lo = m + 1; else hi = m; } return 100 * (1 - lo / L.held.length); }
     function trainSnapshot(pos, neg) { return trainPerson(pos, neg, null); }
-    return { rng, sample, score, llrOf, groupOcc, trainAll, trainSnapshot, trainPerson, likeFit, likeDist, spread, PER_OCC, SNAP_WIN, MAX_NEG };
+    return { rng, sample, score, llrOf, groupOcc, trainAll, trainSnapshot, trainPerson, likeFit, likeDist, likePct, spread, PER_OCC, SNAP_WIN, MAX_NEG };
   }
   const M = mathsLib();
-  const { rng, sample, score, llrOf, groupOcc, likeFit, likeDist, SNAP_WIN } = M;
+  const { rng, sample, score, llrOf, groupOcc, likeFit, likeDist, likePct, SNAP_WIN } = M;
   // familiarity (logged only, v33): a window's distance to the nearest enrolled window, in the holding model's standardised
   // features, against how far the owner's own pickups lie from his other pickups (95th percentile of those distances). For
   // deciding on a guard: did the pinch and other unusual holds lie further out than the owner's normal ones?
@@ -1449,7 +1453,12 @@
     if (!pending && (contFor || !refOk)) occ.changeAt = now;   // the last moment continuity agreed (or there was no reference to differ from)
     // once continuity has dropped, the long-term models judge only what came AFTER it: averaged with the windows from
     // before, a newcomer's first seconds would be outvoted by the owner's last ones (and the reference taken on him)
-    const since = pending ? occ.start - 1 : Math.max(now - VOTE_SPAN_S * 1000, refOk && !contFor ? occ.changeAt : 0);
+    // v59: 'dropped' means continuity has judged and no longer agrees. While a reference just taken has fewer than two windows
+    // to judge by, nothing has dropped, and the long-term models keep their usual span. Until v58 they were cut to the one
+    // window since the reference, so for a few seconds after a model sign-in the banner read 'holding not sure' beside the
+    // holding evidence that had just signed the owner in (seen on the phone, 2 Dec 2026).
+    const settling = !pending && refOk && cK.length < 2;
+    const since = pending ? occ.start - 1 : Math.max(now - VOTE_SPAN_S * 1000, refOk && !contFor && !settling ? occ.changeAt : 0);
     const lt = (hist, mdl, minFor, ceil) => {
       const r = hist.filter(e => e.t > since && !e.over).map(e => e.s).slice(-SIT_WIN);   // windows above the ceiling are no one's evidence
       if (!mdl || !mdl.calib || !r.length || (ceil && (occ.over || occ.unlike))) return 'unsure';   // v58: nor while the hold is unlike the owner's own
@@ -1600,7 +1609,7 @@
           he.over = true; occ.ceilN++; row.ceil = true; if (occ.verified) enrolDoubt();
         } else { occ.sum += row.hs; occ.nIn++; }
         if (like) {   // v58: is this hold like the owner's own? (doubt only)
-          row.lk = likeDist(like, f); occ.lkHist.push(row.lk); if (occ.lkHist.length > LIKE_K) occ.lkHist.shift();
+          row.lk = likeDist(like, f); row.lp = likePct(like, row.lk); occ.lkHist.push(row.lk); if (occ.lkHist.length > LIKE_K) occ.lkHist.shift();
           occ.unlike = occ.lkHist.length >= LIKE_MIN_K && likeMed(occ.lkHist) > like.lim; if (occ.unlike) { occ.unlikeN++; row.unlike = true; }
         } else occ.unlike = false;
         occ.hold = occ.over || occ.unlike || !occ.nIn ? null : llrB(model.calib, occ.sum / occ.nIn, occ.nIn); fire('exHold', occ.hold); }
@@ -2193,12 +2202,15 @@
       el.querySelector('.s').textContent = routed ? sub : 'gated off';
       miniBar(el, v);
     }
-    {   // v58: the likeliness expert. The figure is the pickup's median distance as a multiple of the limit: over 1.00 it doubts
-      const el = document.getElementById('exLike'), on = !!like && routes.includes('holding'), n = occ ? occ.lkHist.length : 0, r = on && n ? likeMed(occ.lkHist) / like.lim : null;
-      el.classList.toggle('off', !on); el.classList.toggle('on', on);
-      el.querySelector('.v').textContent = r == null ? '·' : r.toFixed(2) + '×';
-      el.querySelector('.s').textContent = !likeOn ? 'switched off' : !like ? 'needs a trained model' : !on ? 'gated off' : n < LIKE_MIN_K ? n + '/' + LIKE_MIN_K + ' windows · no say yet' : occ.unlike ? 'unlike your own holds: holding has no say' : 'like your own holds · no say';
-      miniBar(el, r == null ? null : (1 - r) * 12);
+    {   // the likeliness expert. v59: shown as a share, higher is more like the owner: how many of the owner's own enrolled holds are
+      // less typical than this pickup (v58 showed the distance over the limit, which fell as the hold got better and read backwards)
+      const el = document.getElementById('exLike'), on = !!like && routes.includes('holding'), n = occ ? occ.lkHist.length : 0, at = like ? Math.round(100 * (1 - like.q)) : 20;
+      const pc = on && n ? likePct(like, likeMed(occ.lkHist)) : null;
+      el.classList.toggle('off', !on); el.classList.toggle('on', on); el.style.setProperty('--at', at + '%');
+      el.querySelector('.v').textContent = pc == null ? '·' : Math.round(pc) + '%';
+      el.querySelector('.s').textContent = !likeOn ? 'switched off' : !like ? 'needs a trained model' : !on ? 'gated off' : n < LIKE_MIN_K ? n + '/' + LIKE_MIN_K + ' windows · no say yet'
+        : occ.unlike ? 'unlike your own holds (under ' + at + '%): holding has no say' : 'like your own holds · no say (doubts under ' + at + '%)';
+      const bar = el.querySelector('.mini i'); bar.style.left = '0'; bar.style.width = (pc == null ? 0 : Math.max(2, pc)) + '%'; bar.style.background = pc != null && pc < at ? 'var(--mark)' : 'var(--good)';
     }
     const mv = session.votes || {}, mw = { for: 'for', against: 'against', unsure: 'not sure', abstain: 'no say' };
     document.getElementById('moeFused').textContent = !occ ? 'no pickup' : occ.verified && session.state === 'in' && !occ.hsHist.length ? 'Strong unlock' : 'holding ' + mw[mv.hold || 'unsure'] + ' · continuity ' + mw[mv.cont || 'abstain'] + (like ? ' · likeliness ' + (occ.unlike ? 'doubts' : 'no say') : '');
@@ -2366,9 +2378,9 @@
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   function saveWindows() {
     const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'phone', 'verified', 'enrolled',
-      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'unlike', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
+      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'like_pct', 'unlike', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
     download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
-      r.holder, r.person, phoneId, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.unlike ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
+      r.holder, r.person, phoneId, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.lp == null ? '' : Math.round(r.lp), r.unlike ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
   // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
@@ -2578,7 +2590,7 @@
     policy(p) { policy = p; },
     forget(cut) { return forgetSince(cut); },
     likely(on) { likeOn = !!on; likePrepare(); return !!like; },
-    like() { return { on: likeOn, ready: !!like, lim: like ? like.lim : null, n: like ? like.n : 0, nOcc: like ? like.nOcc : 0, unlike: occ ? occ.unlike : null, dist: occ && occ.lkHist.length ? likeMed(occ.lkHist) : null }; },
+    like() { return { on: likeOn, ready: !!like, lim: like ? like.lim : null, n: like ? like.n : 0, nOcc: like ? like.nOcc : 0, unlike: occ ? occ.unlike : null, dist: occ && occ.lkHist.length ? likeMed(occ.lkHist) : null, pct: like && occ && occ.lkHist.length ? likePct(like, likeMed(occ.lkHist)) : null }; },
     nohand() { return { on: noHandOn, flag: noHand, share: nhEma, ratio: ema.a412S > 1e-9 ? Math.sqrt(ema.g412S / ema.a412S) : null, slow: Math.sqrt(ema.gSlow) }; },
     sess() { return { state: session.state, why: session.why, votes: session.votes, log: sessLog.slice(-50) }; },
     async importUrl(url, name) { const t = await (await fetch(url)).text(); await importFiles([new File([t], name)]); },
