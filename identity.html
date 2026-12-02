@@ -254,6 +254,16 @@
 
 <details>
   <summary>Pickups and saved files</summary>
+  <p class="note">Mark this stretch (for recordings only). The mark is written into the samples and windows files as a <b>scene</b> column. It changes nothing else: not who the holder is, not what is learned, not what the models decide. Tap a mark again to clear it; the status at the top shows a mark that is on.</p>
+  <div class="seg" id="sceneSeg">
+    <button data-scene="in hand" aria-pressed="false">In hand</button>
+    <button data-scene="resting" aria-pressed="false">Resting, no hand</button>
+    <button data-scene="propped" aria-pressed="false">Propped, no hand</button>
+  </div>
+  <div class="seg" id="placeSeg">
+    <button data-place="vehicle" aria-pressed="false">In a vehicle</button>
+    <button data-place="home" aria-pressed="false">At home</button>
+  </div>
   <div class="tablewrap"><table id="occTable"><thead><tr><th>time</th><th>held s</th><th>win</th><th>holder</th><th>signed in</th><th>hold</th><th>cont</th><th>fused</th><th>chain</th></tr></thead><tbody></tbody></table></div>
   <div class="row">
     <button class="secondary" id="winCsvBtn" disabled>Save windows CSV</button>
@@ -287,6 +297,7 @@
     <button class="secondary" id="quarBtn" disabled>No days set aside</button>
     <button class="secondary" id="delOwnerBtn">Delete owner data</button>
     <button class="secondary" id="delBgBtn">Delete background</button>
+    <button class="secondary" id="delPersonBtn">Remove a recorded person</button>
     <button class="secondary" id="signOutBtn">Change name</button>
   </div>
 </details>
@@ -298,7 +309,7 @@
 
 <script>
 (() => {
-  const VERSION = 59;
+  const VERSION = 60;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -978,6 +989,15 @@
     } catch (err) { worker = false; }
     return worker;
   }
+  // v60: a job that never answers (a worker lost while Safari held the page suspended) is given up after a time limit: the
+  // worker is replaced and whatever waited on it fails cleanly, so training can run again without a reload. Until v59
+  // 'training' then stayed true for good and nothing learned afterwards reached the model.
+  const TRAIN_LIMIT_S = 180, SNAP_LIMIT_S = 60;
+  function resetWorker(why) { for (const j of jobs.values()) j.rej(new Error(why)); jobs.clear(); try { if (worker) worker.terminate(); } catch (err) {} worker = null; }
+  function runJobLimit(job, args, progress, limitS = TRAIN_LIMIT_S) {
+    let timer; const lim = new Promise((_, rej) => { timer = setTimeout(() => { resetWorker('no answer in ' + limitS + ' s'); rej(new Error('no answer in ' + limitS + ' s')); }, limitS * 1000); });
+    return Promise.race([runJob(job, args, progress), lim]).finally(() => clearTimeout(timer));
+  }
   function runJob(job, args, progress) {
     const w = getWorker();
     if (!w) return new Promise(res => setTimeout(res, 0)).then(() =>   // fallback: same code on the main thread
@@ -1046,7 +1066,7 @@
   // their names by hand, and a day later nobody could say who had held which phone. Each sample now carries the clock time,
   // the holder and the person; each phone makes itself a label once (phoneId) that goes into every file name and into the
   // samples and windows files; and a recording for someone else asks for initials every time it is opened.
-  let phoneId = '', contribCode = '';
+  let phoneId = '', contribCode = '', sceneNow = ''; const mark = { scene: '', place: '' };   // v60: sceneNow, the mark on the recording
   const winLog = [];           // window rows for CSV
   let restBlock = [], calMode = false, calStartN = 0;
   const GCANDS = [];   // all 12 axis orders and signs tried by gyroCheck
@@ -1140,7 +1160,7 @@
     ctxSample(c, hasLin ? raw.slice(6, 9) : null);
     if (++tickN % TICK === 0) ctxTick();
     const i = sampleIdx++;
-    samples.push([i, t, ...c, ctx, nowMs(), holder, personCode()]);
+    samples.push([i, t, ...c, ctx, nowMs(), holder, personCode(), sceneNow]);
     if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
     if (!segBuf) { segBuf = { i0: i, ch: [[], [], [], [], [], []] }; ctxBuf = []; }
     for (let k = 0; k < 6; k++) segBuf.ch[k].push(c[k]);
@@ -1393,7 +1413,7 @@
   async function buildRef(r) {
     if (bg.length < 20) { status('The session reference needs background windows (Load background).'); return; }
     r.fitting = true; snapBusy++;
-    try { const snap = await runJob('snap', { pos: r.win, neg: sample(bg.map(x => x.f), M.MAX_NEG, rng(r.startI)) }); if (ref === r) { r.snap = snap; render(); } }
+    try { const snap = await runJobLimit('snap', { pos: r.win, neg: sample(bg.map(x => x.f), M.MAX_NEG, rng(r.startI)) }, null, SNAP_LIMIT_S); if (ref === r) { r.snap = snap; render(); } }
     catch (err) { status('Session reference failed: ' + err.message); }
     finally { r.fitting = false; snapBusy--; }
   }
@@ -1402,7 +1422,7 @@
     if (!occ) startOccasion(now);
     if (!occ.pickDone) occ.judged = false;   // unlocked before the models had decided: not a test of them
     occ.verified = true; occ.strong = true; occ.unlockAt = now; occ.pickDone = true;
-    if (holder === 'owner') { newRef(); session.anchorAt = now; session.by = 'Strong unlock'; session.lastFor = now; session.lastForI = sampleIdx; session.votes = {}; sessSet('in', ''); }
+    if (holder === 'owner') { newRef(); session.anchorAt = now; DB.set('anchorAt', now); session.by = 'Strong unlock'; session.lastFor = now; session.lastForI = sampleIdx; session.votes = {}; sessSet('in', ''); }
   }
   // how a pickup ended up, for the tables: signed in by the unlock or by the models, not recognised, or (shadow) what the models would have done
   const outcome = o => o.modelIn ? 'models: ' + o.modelIn + (o.strong ? '; then unlock' : '') : o.strong ? 'unlock' : o.judged ? (o.pickDone ? 'not recognised' : 'too short to judge')
@@ -1543,7 +1563,7 @@
     if (test) testPickupEnded(ended);
     if (CONTRIB && ended.elig >= 8) contrib.holds++;   // a hold of 20 s or more of still windows counts
     renderTable();
-    if (learned) train(false);
+    if (learned) { likePrepare(); train(false); }   // v60: the likeliness expert takes in the new holds at once; until v59 only when a retrained model was adopted, so it went stale whenever one was refused or training had not run
   }
   function breakStream(why) {   // lost track of the phone: end the pickup and start the evidence afresh
     if (occ) endOccasion(nowMs());
@@ -1595,7 +1615,7 @@
     const elig = cx.filter(c => ELIGIBLE.has(c)).length / cx.length >= ELIGIBLE_FRAC && !counts.surface && calib.restS.length >= REST_MIN_S;
     const f = FEAT.features(withNoise(w.ch, bgNoiseRef || NOISE_REF));   // holding features, noise matched to the holding background
     const row = { i0: w.i0, t, wall: nowMs(), occ: occ ? occ.id : '', chain: occ ? occ.chain : '', ctx: major, elig, holder, person: personCode(),
-      verified: !!(occ && occ.verified), enrolled: false, hs: null, cs: null, f };
+      verified: !!(occ && occ.verified), enrolled: false, hs: null, cs: null, scene: sceneNow, f };
     if (occ && major !== 'surface') occ.held += HOP / FS;
     if (occ && elig) {
       occ.person = personCode(); occ.holder = holder; occ.elig++;
@@ -1692,6 +1712,14 @@
   let like = null, likeOn = !HARNESS || /[?&]likely\b/.test(location.search);
   const likeMed = a => { const b = a.slice().sort((x, y) => x - y), h = b.length >> 1; return b.length % 2 ? b[h] : (b[h - 1] + b[h]) / 2; };
   function likePrepare() { like = null; if (likeOn && model) like = likeFit(ownerT(), bg); }
+  // v60, diagnostics: how current the model and the likeliness expert are
+  const modelText = () => {
+    if (!model) return '';
+    const since = Math.max(0, (quarDays.length ? ownerT().length : owner.length) - model.nWin), d = model.at ? new Date(model.at) : null;
+    return 'Model trained ' + (d ? d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + d.toTimeString().slice(0, 5) : 'before v60 (time not recorded)') + ' on ' + model.nWin + ' windows; ' +
+      (since ? since + ' learned since' + (training ? ', training now' : trainHidden ? ', training waits for the page to be visible' : '') : 'nothing learned since') +
+      '. Likeliness: ' + (like ? 'built from ' + like.n + ' windows of ' + like.nOcc + ' pickups' : likeOn ? 'not built' : 'off') + '. ';
+  };
   const ceilOver = hist => { if (!holdNorm || hist.length < HOLD_CEIL_K) return false; const r = hist.slice(-HOLD_CEIL_K); return (r.reduce((x, e) => x + e.s, 0) / r.length - holdNorm.mu) / holdNorm.sd > HOLD_CEIL_Z; };
   const llrB = (c, s, k) => { const ke = Math.min(k, SIT_WIN), v = llrOf(c, s, ke); if (v == null) return null; const b = Math.min(LLR_CAP, speedTier().a * Math.sqrt(ke)); return Math.max(-b, Math.min(b, v)); };
   // verdict speed: how much one window may say. A verdict (|evidence| >= 2.3) needs 2.3 / a squared windows; the first
@@ -1860,24 +1888,25 @@
   function gaitReady() {
     return groupOcc(ownerWalk).length >= MIN_OCC && ownerWalk.length >= MIN_WIN && new Set(bgWalk.map(r => r.person)).size >= MIN_BG_PEOPLE;
   }
-  let retrainPending = false;
+  let retrainPending = false, trainHidden = false, trainRetried = false;   // v60: training waits while the page is hidden; a job with no answer is retried once
   async function train(manual = true) {
     const rd = readyToTrain();
     if (!rd.ok && !swipeReady() && !gaitReady()) { if (manual) status('Not ready to train: needs ' + rd.why.join(', ') + '.'); return; }
+    if (document.hidden && !manual && !HARNESS) { trainHidden = true; return; }   // v60: hiding the page ends the pickup, which used to start training just as Safari suspended the page; it now starts on return
     if (training) { retrainPending = true; return; }   // new data arrived mid-training: train again when this one ends
     training = true; render();
     try {
       if (swipeReady()) {
-        const so = await runJob('train', { owner: ownerSw, bg: bgSw, prev: swModel, opts: SWIPE_TRAIN }, p => status('Training swipes in the background: ' + p + '.'));
+        const so = await runJobLimit('train', { owner: ownerSw, bg: bgSw, prev: swModel, opts: SWIPE_TRAIN }, p => status('Training swipes in the background: ' + p + '.'));
         swModel = so; await DB.set('swModel', swModel);
       }
       if (gaitReady()) {
-        const go = await runJob('train', { owner: ownerWalk, bg: bgWalk, prev: gaitModel, opts: { cont: false } }, p => status('Training walking in the background: ' + p + '.'));
+        const go = await runJobLimit('train', { owner: ownerWalk, bg: bgWalk, prev: gaitModel, opts: { cont: false } }, p => status('Training walking in the background: ' + p + '.'));
         gaitModel = go; await DB.set('gaitModel', gaitModel);
       }
       if (!rd.ok) throw new Error('holding model not ready: needs ' + rd.why.join(', '));
       const tOwner = ownerT();
-      const out = await runJob('train', { owner: tOwner, bg, prev: model }, p => status('Training in the background: ' + p + '.'));
+      const out = await runJobLimit('train', { owner: tOwner, bg, prev: model }, p => status('Training in the background: ' + p + '.'));
       const worse = manual ? '' : refuseModel(model, out);
       if (worse) {   // v54: the model in use stays
         refused = { at: nowMs(), why: worse, eer4: out.eer4, was: model.eer4 }; refusedN++; await DB.set('refused', refused);
@@ -1886,7 +1915,7 @@
         else gateRetry = false;
         throw new Error('the retrained model was not adopted: ' + worse + ' Your model stays as it was' + (retrainPending ? '; the newest day\'s learning is set aside and training runs again without it' : '') + '. Setup: Train now adopts a new model whatever the check says');
       }
-      model = out; refused = null; gateRetry = false; DB.set('refused', null);
+      model = out; model.at = nowMs(); trainRetried = false; refused = null; gateRetry = false; DB.set('refused', null);
       await DB.set('model', model);
       holdPrepare(); likePrepare();
       status('Trained on ' + model.nWin + ' windows from ' + model.nOcc + ' pickups against ' + model.nBg + ' other people in ' +
@@ -1894,7 +1923,10 @@
         (model.eer4 != null ? ' Estimated error at 20 s held, against the background people: ' + (100 * model.eer4).toFixed(1) + '% (equal error).' : '') + (model.calib ? '' : ' Calibration failed: too few pickups.') +
         (swModel ? ' Swipes: ' + swModel.nWin + ' from ' + swModel.nOcc + ' pickups' + (swModel.calib ? '' : ', calibration not yet') + '.' : '') +
         (gaitModel ? ' Walking: ' + gaitModel.nWin + ' windows from ' + gaitModel.nOcc + ' pickups' + (gaitModel.eer4 != null ? ', est. error ' + (100 * gaitModel.eer4).toFixed(1) + '% at 20 s' : '') + '.' : ''));
-    } catch (err) { status('Training: ' + err.message + (swModel || gaitModel ? ' (swipe or walking model updated).' : '.')); }
+    } catch (err) {
+      status('Training: ' + err.message + (swModel || gaitModel ? ' (swipe or walking model updated).' : '.'));
+      if (/^no answer in/.test(err.message) && !trainRetried) { trainRetried = true; retrainPending = true; }   // v60: once more with a fresh worker
+    }
     training = false; render();
     if (retrainPending) { retrainPending = false; train(false); }
   }
@@ -2190,7 +2222,7 @@
     const routes = !running || !occ ? [] : walking ? (ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(ref && ref.snap ? ['continuity'] : []), ...(swipeModels ? ['swipes'] : [])] : [];
     document.getElementById('moeRoute').textContent = running ? 'routes to: ' + (routes.length ? routes.join(' · ') : 'none (' + (!occ ? 'not in hand' : walking ? 'arm swinging' : 'moving') + ')') : '';
     const ex = [
-      ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC + ' pickups' : occ && occ.over ? 'over ceiling' : occ && occ.unlike ? 'unlike your holds' : occ && occ.n ? occ.n + ' windows' : 'ready'],
+      ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC + ' pickups' : occ && occ.over ? 'over ceiling' : occ && occ.unlike ? 'unlike your holds' : occ && occ.n ? (occ.n < SIT_WIN ? 'building · ' + occ.n + ' of ' + SIT_WIN + ' windows' : occ.n + ' windows') : 'ready'],   // v60: the figure is capped by the window count until SIT_WIN
       ['exCont', !!(occ && ref && ref.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, ref ? (ref.snap ? (occ && occ.cn ? occ.cn + ' windows' : 'ready') : 'ref ' + ref.win.length + '/' + SNAP_WIN) : 'after unlock'],
       ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : (occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching') + (SWIPE_VOTES ? '' : ' · no vote')],
       ['exWalk', !!gaitModel, routes.includes('walking'), occ ? occ.gait : null, !bgWalk.length ? 'no background' : !gaitModel ? Math.min(ownerWalk.length, MIN_WIN) + '/' + MIN_WIN : (occ && occ.gSeen ? occ.gSeen + ' windows' : 'ready') + (WALK_VOTES ? '' : ' · no vote')],
@@ -2315,7 +2347,7 @@
       (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '') +
       (bgWalk.length ? ck(!!gaitModel, gaitModel ? 'Walking' : 'Walking ' + Math.min(ownerWalk.length, MIN_WIN) + ' of ' + MIN_WIN) : '');
     ui.rCtx.textContent = CTX_NAME[ctx] || '';
-    ui.runState.textContent = !running ? '● Stopped' : measuring ? '● Starting: measuring the sample rate' : '● Live · ' + rateHz + ' samples/s' + (training ? ' · training' : '');
+    ui.runState.textContent = !running ? '● Stopped' : measuring ? '● Starting: measuring the sample rate' : '● Live · ' + rateHz + ' samples/s' + (training ? ' · training' : '') + (sceneNow ? ' · marked: ' + sceneNow : '');
     ui.runState.className = 'runstate' + (!running ? '' : measuring ? ' starting' : ' live');
     ui.rCal.textContent = calib.restS.length >= REST_MIN_S ? 'done ✓' : calib.restS.length + ' of ' + REST_MIN_S + ' s';
     ui.rOcc.textContent = occ ? Math.round(occ.held) + (occ.verified ? ' ✓' : '') : '';
@@ -2348,7 +2380,7 @@
       (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
       (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; holding windows matched to the background (' + (bgNoiseRef ? 'its own level' : 'H-MOG level') + ') by adding accel ' + noiseFor(bgNoiseRef || NOISE_REF).slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + noiseFor(bgNoiseRef || NOISE_REF).slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
     const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = maturityText(mat) + ' Track record (no vote): ' + (track.z.length ? track.z.length + ' pickup' + (track.z.length === 1 ? '' : 's') + ' by the same holder since the last Strong unlock, mean ' + (track.z.reduce((x, y) => x + y, 0) / track.z.length).toFixed(1) + ' (0 is your enrolled average)' : 'nothing since the last Strong unlock') + '.' + ' Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '; a pickup is signed in by holding alone after ' + HOLD_MIN_K + ' windows or more (~18 s). Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
+    ui.dataDiag.textContent = modelText() + maturityText(mat) + ' Track record (no vote): ' + (track.z.length ? track.z.length + ' pickup' + (track.z.length === 1 ? '' : 's') + ' by the same holder since the last Strong unlock, mean ' + (track.z.reduce((x, y) => x + y, 0) / track.z.length).toFixed(1) + ' (0 is your enrolled average)' : 'nothing since the last Strong unlock') + '.' + ' Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '; a pickup is signed in by holding alone after ' + HOLD_MIN_K + ' windows or more (~18 s). Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
       'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (model ? ' (model calibrated by leaving out a ' + (model.cvBy || 'pickup') + (model.nDays >= IMPOSTOR_DAYS ? '' : '; Impostor verdicts start at ' + IMPOSTOR_DAYS + ' enrolled days') + ')' : '') + '. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
       (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     // v44 turned this warning into a mild note, as 'overstated'. It was right: the one other person tested on a phone other
@@ -2377,10 +2409,10 @@
   const num = (v, d = 4) => v == null ? '' : v.toFixed(d);
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   function saveWindows() {
-    const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'phone', 'verified', 'enrolled',
+    const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'phone', 'scene', 'verified', 'enrolled',
       'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'like_pct', 'unlike', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
     download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
-      r.holder, r.person, phoneId, r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.lp == null ? '' : Math.round(r.lp), r.unlike ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
+      r.holder, r.person, phoneId, r.scene || '', r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.lp == null ? '' : Math.round(r.lp), r.unlike ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
   // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
@@ -2398,8 +2430,8 @@
     download('identity_v' + VERSION + '_motion100_' + stamp() + '.csv', ['t_s,ax,ay,az,gx,gy,gz,context,reading,touching', ...rows]);
   }
   function saveSamples() {
-    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context,wall_ms,holder,person,phone',
-      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], Math.round(s[9]), s[10], String(s[11]).replace(/,/g, ';'), phoneId].join(','))]);
+    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context,wall_ms,holder,person,phone,scene',
+      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], Math.round(s[9]), s[10], String(s[11]).replace(/,/g, ';'), phoneId, s[12] || ''].join(','))]);
   }
   function saveOccasions() {
     download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr,first_verdict,seconds_to_first_verdict,outcome,hold_z,track_n,track_z,ceiling_windows,unlike_windows',
@@ -2479,6 +2511,13 @@
   const noHandShow = () => { noHandBtn.textContent = 'No-hand rule: ' + (noHandOn ? 'on (experimental)' : 'off'); };
   noHandBtn.addEventListener('click', () => { noHandOn = !noHandOn; DB.set('noHand', noHandOn); noHandShow(); });
   noHandShow();
+  // v60: a mark on the recording that touches nothing else. Three recordings of 2 Dec 2026 were saved under the wrong labels
+  // because the only way to tag a stretch was to change the holder, which also changes what is stored and learned.
+  for (const [seg, key] of [['sceneSeg', 'scene'], ['placeSeg', 'place']]) for (const b of document.querySelectorAll('#' + seg + ' button')) b.addEventListener('click', () => {
+    mark[key] = mark[key] === b.dataset[key] ? '' : b.dataset[key]; sceneNow = [mark.place, mark.scene].filter(Boolean).join(' ');
+    for (const o of document.querySelectorAll('#' + seg + ' button')) o.setAttribute('aria-pressed', String(mark[key] === o.dataset[key]));
+    render();
+  });
   const likeBtn = document.getElementById('likeBtn');
   const likeShow = () => { likeBtn.textContent = 'Likeliness expert: ' + (likeOn ? 'on (experimental)' : 'off'); };
   likeBtn.addEventListener('click', () => { likeOn = !likeOn; DB.set('likeOn', likeOn); likeShow(); likePrepare(); render(); });
@@ -2503,7 +2542,23 @@
     await DB.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe' || r.kind === 'owner_walk'); owner = []; ownerSw = []; ownerWalk = []; swModel = null; gaitModel = null; await DB.set('swModel', null); await DB.set('gaitModel', null); model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
   ui.delBg.addEventListener('click', async () => { if (!confirm('Delete all background windows (including people recorded on this phone)?')) return;
     await DB.deleteWins(r => r.kind === 'bg' || r.kind === 'bg_swipe' || r.kind === 'bg_walk'); bg = []; bgSw = []; bgWalk = []; render(); status('Background deleted.'); });
+  // v60: one person recorded on this phone can be removed (a hold recorded under the wrong label stayed as a negative for good)
+  document.getElementById('delPersonBtn').addEventListener('click', async () => {
+    const here = r => r.src === 'this phone', cnt = {};
+    for (const r of bg) if (here(r)) cnt[r.person] = (cnt[r.person] || 0) + 1;
+    for (const r of [...bgSw, ...bgWalk]) if (here(r) && r.person) cnt[r.person] = cnt[r.person] || 0;
+    const names = Object.keys(cnt); if (!names.length) { status('No one else has been recorded on this phone.'); return; }
+    const pick = (prompt('People recorded on this phone (holding windows):\n' + names.map(n => n + ' (' + cnt[n] + ')').join('\n') + '\n\nType the name to remove, exactly as shown:', names[names.length - 1]) || '').trim();
+    if (!pick) return;
+    if (!(pick in cnt)) { status('No recorded person named "' + pick + '".'); return; }
+    if (!confirm('Remove ' + pick + ' (' + cnt[pick] + ' holding windows) from this phone? Your model is then trained again without them.')) return;
+    const hit = r => here(r) && r.person === pick;
+    bg = bg.filter(r => !hit(r)); bgSw = bgSw.filter(r => !hit(r)); bgWalk = bgWalk.filter(r => !hit(r));
+    await DB.deleteWins(r => (r.kind === 'bg' || r.kind === 'bg_swipe' || r.kind === 'bg_walk') && r.src === 'this phone' && r.person === pick);
+    likePrepare(); render(); status('Removed ' + pick + '. Training again without them.'); train();
+  });
   document.addEventListener('visibilitychange', async () => {
+    if (!document.hidden && trainHidden) { trainHidden = false; train(false); }   // v60: the training put off while hidden
     if (document.hidden && running) { breakStream('page hidden'); prev = null; }
     else if (!document.hidden && running) { try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (err) {} }   // v52: the browser drops the screen wake lock whenever the page is hidden; without this the screen could lock during a hold after coming back
   });
@@ -2536,6 +2591,10 @@
       policy = pol === 'models' ? 'models' : 'unlock'; policyShow();
       if (await DB.get('noHand') === false) noHandOn = false; noHandShow();
       if (await DB.get('likeOn') === false) likeOn = false; likeShow();
+      // v60: the last Strong unlock is remembered across a reload for the rest of its ANCHOR_KEEP_S. Until v59 it lived in the
+      // page only, so after every reload the models were not asked about any pickup until the next unlock, and the page sat
+      // at Locked beside 'looks like you' (seen on the phone, 2 Dec 2026). Not in the harness, whose clock is its own.
+      if (!HARNESS) { const a = await DB.get('anchorAt'); if (a && nowMs() - a >= 0 && nowMs() - a < ANCHOR_KEEP_S * 1000) session.anchorAt = a; }
       phoneId = await DB.get('phoneId') || '';   // v57: made once per phone (not from Math.random: the harness's noise uses that)
       if (!phoneId) { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; phoneId = 'ph' + Array.from(crypto.getRandomValues(new Uint8Array(4)), b => A[b % 32]).join(''); DB.set('phoneId', phoneId); }
       { const pl = document.getElementById('phoneLbl'); if (pl) pl.textContent = phoneId; }
