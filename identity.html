@@ -53,6 +53,10 @@
   #useScroll { height: 46vh; overflow-y: auto; -webkit-overflow-scrolling: touch; border: 1.5px solid var(--rule); border-radius: 6px; padding: 10px 12px; background: var(--panel); }
   #useScroll p { margin: 0 0 14px; color: var(--ink-2); line-height: 1.45; }
   #actClock { font-variant-numeric: tabular-nums; }
+  #useBar { position: sticky; top: 0; z-index: 2; display: flex; gap: 10px; align-items: center; background: var(--paper); padding: 8px 0; border-bottom: 1.5px solid var(--rule); margin-bottom: 8px; }
+  #useState { flex: 1; font-weight: 600; font-size: 15px; }
+  #useState small { display: block; font-weight: 400; font-size: 12px; color: var(--muted); }
+  #useState.in { color: #1a7f37; } #useState.check { color: #9a6700; } #useState.out { color: #b42318; }
   label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); flex: 1; min-width: 120px; }
   input[type=text] { font: inherit; font-size: 15px; padding: 9px 10px; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--panel); color: var(--ink); }
   [hidden] { display: none !important; }
@@ -259,6 +263,7 @@
 <details>
   <summary>Use test: scroll and type</summary>
   <p class="note">For recordings of ordinary use. Tap a mark, then scroll the text or type in the box without putting the phone down; tap the mark again to clear it. The mark goes into the <b>scene</b> column of the samples and windows files and changes nothing else. Nothing you type is stored or read, and the models use no touch: only the phone's motion is recorded, as always.</p>
+  <div id="useBar"><div id="useState">not running</div><button class="secondary" id="useUnlock" disabled>Strong unlock</button></div>
   <div class="seg" id="actSeg">
     <button data-act="scrolling" aria-pressed="false">Scrolling</button>
     <button data-act="typing" aria-pressed="false">Typing</button>
@@ -329,7 +334,7 @@
 
 <script>
 (() => {
-  const VERSION = 63;
+  const VERSION = 64;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1716,6 +1721,7 @@
       sessionStep('walk');
     }
     row.hold = occ ? occ.hold : null; row.cont = occ ? occ.cont : null; row.fused = occ ? occ.fused : null; row.chainLLR = chainLLR(); row.gait = occ ? occ.gait : null;
+    row.sess = occ ? session.state : '';   // v64: the session state once this window was judged
     winLog.push(row); if (winLog.length > 2000) winLog.shift();
     ui.winCsv.disabled = false; ui.smpCsv.disabled = false;
     render();
@@ -2483,9 +2489,9 @@
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   function saveWindows() {
     const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'phone', 'scene', 'verified', 'enrolled',
-      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'like_pct', 'unlike', 'cont_ref', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
+      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'like_pct', 'unlike', 'cont_ref', 'session', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
     download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
-      r.holder, r.person, phoneId, r.scene || '', r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.lp == null ? '' : Math.round(r.lp), r.unlike ? 1 : 0, r.cref == null ? '' : r.cref, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
+      r.holder, r.person, phoneId, r.scene || '', r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.lp == null ? '' : Math.round(r.lp), r.unlike ? 1 : 0, r.cref == null ? '' : r.cref, r.sess || '', ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
   // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
@@ -2596,7 +2602,14 @@
   // marks only label the recording (the scene column), as the others do.
   { const el = document.getElementById('useScroll'), t = ['A phone held in the hand is never quite still.', 'The hand that holds it moves a little with every breath.', 'Reading leaves the phone steadier than writing does.', 'Each press of a key gives the phone a small push.', 'A thumb drawn up the glass tilts it and lets it settle again.', 'What the page records is only how the phone moves.', 'Nothing typed here is kept.', 'Scroll at your usual pace, as you would read a long article.'];
     let h = ''; for (let i = 1; i <= 260; i++) h += '<p>' + i + '. ' + t[i % t.length] + ' ' + t[(i * 3 + 5) % t.length] + '</p>'; el.innerHTML = h;
-    setInterval(() => { const s = Math.floor((Date.now() - actSince) / 1000); document.getElementById('actClock').textContent = mark.act ? mark.act + ' · ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') : 'no activity marked'; }, 500); }
+    // v64: the session state and the unlock, where the eyes and thumbs are during a use test. Scrolling up to the banner to
+    // read the state changed the hold and, in Safari, starved the motion stream (recording of 6 Dec 2026).
+    const us = document.getElementById('useState'), ub = document.getElementById('useUnlock'); ub.addEventListener('click', strongUnlock);
+    setInterval(() => { const s = Math.floor((Date.now() - actSince) / 1000); document.getElementById('actClock').textContent = mark.act ? mark.act + ' · ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') : 'no activity marked';
+      const st = !running ? '' : !occ ? 'none' : session.state, ago = occ && session.lastFor ? Math.max(0, Math.round((nowMs() - session.lastFor) / 1000)) : null;
+      us.className = st === 'none' ? '' : st; ub.disabled = ui.unlock.disabled;
+      us.innerHTML = !running ? 'not running' : st === 'none' ? 'no pickup' : st === 'in' ? 'Signed in<small>by ' + (session.by || 'the models') + '</small>'
+        : st === 'check' ? 'Checking<small>something changed' + (ago != null ? ' · ' + ago + ' s since last confirmed' : '') + '</small>' : 'Signed out<small>' + (session.why || 'tap Strong unlock') + '</small>'; }, 500); }
   const likeBtn = document.getElementById('likeBtn');
   const likeShow = () => { likeBtn.textContent = 'Likeliness expert: ' + (likeOn ? 'on (experimental)' : 'off'); };
   likeBtn.addEventListener('click', () => { likeOn = !likeOn; DB.set('likeOn', likeOn); likeShow(); likePrepare(); render(); });
