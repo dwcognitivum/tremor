@@ -302,12 +302,14 @@
     <button class="secondary" id="noHandBtn">No-hand rule: on (experimental)</button>
     <button class="secondary" id="likeBtn">Likeliness expert: on (experimental)</button>
     <button class="secondary" id="recBtn">Pickup record vote: on (experimental)</button>
+    <button class="secondary" id="refsBtn">Reference per activity: on (experimental)</button>
   </div>
   <input type="file" id="bgFile" accept=".json,.csv,application/json,text/csv" multiple hidden>
   <p class="note">To add someone to your background: send them this page's address with ?contribute on the end. On their own phone it asks only for their initials and four 30-second holds, and saves two files. Load the windows file they send back with Load background.</p>
   <p class="note">This phone's label is <b id="phoneLbl">not set yet</b>. It is written into the name of every file saved here, and each row of a samples file says who was holding the phone and when, so a recording cannot lose track of whose it is or which phone made it.</p>
   <p class="note">Likeliness expert (experimental): it asks whether a hold is like your own holds, using your enrolled pickups only. Its figure is a percentage: how many of your own enrolled holds are less typical than this one, so higher is more like you, and it doubts under 20%. It never signs anyone in. When a pickup is unlike your holds, the holding model has no say and a Strong unlock is needed; expect that on roughly one of your own pickups in seven. It is there to catch what the holding model cannot: a phone that is steady because no hand is on it.</p>
   <p class="note">Pickup record vote (experimental): since your last Strong unlock the page keeps the figures of your last three pickups. One pickup is one look at the holder; several are several looks. When the last two or three together score below what your own pickups normally do, the holding model has no say and a Strong unlock is needed, which also starts the record again. It never signs anyone in, says nothing about a first pickup, and takes its bar from your own enrolled pickups alone. It starts once your model has next been trained.</p>
+  <p class="note">Reference per activity (experimental): continuity compares your hold with the one in the 20 seconds after a Strong unlock. Typing is a different hold from reading, so changing between them looked like a change of holder. Now, when you Strong unlock in a new activity, the earlier reference is kept beside the new one, and each moment is judged by whichever fits best: going back to the first activity is recognised. One earlier reference is kept; all of them lapse 10 minutes after the last time one agreed. The cost is that a second reference is a second chance for someone else to match.</p>
   <p class="diag" id="diag"></p>
   <p class="diag" id="dataDiag"></p>
   <div class="row">
@@ -327,7 +329,7 @@
 
 <script>
 (() => {
-  const VERSION = 62;
+  const VERSION = 63;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1406,6 +1408,18 @@
   const dataS = i => (sampleIdx - i) / FS;
   let session = { state: 'out', lastFor: 0, lastForI: 0, why: '', by: '', anchorAt: 0, votes: {} }, sessLog = [];
   let ref = null;          // the session's reference: { snap, win, startI, fitting }
+  // v63: a reference per activity (experimental; a switch in Setup; off in the harness unless ?refs). One reference means the
+  // owner's own change of activity reads as a change of holder, and after the unlock that follows, going back reads as one
+  // again. Now a reference taken after a Strong unlock is KEPT when a newer one replaces it (REF_KEPT of them), and each window
+  // is judged by whichever reference fits it best. The page need not know what the activity is, so no touch is used. A
+  // reference taken on the models' say alone is used while current and not kept. All of them lapse together (REF_KEEP_S).
+  // Evidence, 6 Dec 2026. Harness people offline (ijepa/activity_refs.py, 31 owners, tasks reading / writing / map): the owner
+  // going back to the first task is doubted 64% of the time with the latest reference alone and 14% with either; with the bar
+  // raised until as many strangers are caught as before, 20% (-44 points [-50, -31]). The tester's phone (ijepa/typing_ref.mjs):
+  // the unlock reference agreed with none of 48 typing windows, a reference from the first 20 s of typing agreed at 39 of 39
+  // steps of the 100 s after. The cost: two references are two chances for a stranger (Oxford people: 3.1% of steps, 6.1%).
+  const REF_KEPT = 1;
+  let kept = [], refsOn = !HARNESS || /[?&]refs\b/.test(location.search);
   // v54: a retrained model is adopted only if it is not clearly worse than the one in use. Every Strong unlock teaches, and
   // nothing checked what the teaching did: on 1 Dec 2026 a day of unusual pickups left the tester unrecognised. The measure
   // is the model's own estimated error (equal error at four windows, the owner's pickups scored by models trained without
@@ -1437,11 +1451,16 @@
     session.state = state; if (why != null) session.why = why;
     sessLog.push({ t: nowMs(), state, why: why || '', by: session.by }); if (sessLog.length > 500) sessLog.shift();
   }
-  function newRef() { ref = { snap: null, win: [], startI: sampleIdx, fitting: false }; if (occ) { occ.csHist = []; occ.csAt = []; occ.csum = 0; occ.cn = 0; occ.cont = null; } }
+  function newRef(strong) {
+    if (refsOn && ref && ref.snap && ref.strong) { kept.unshift({ snap: ref.snap, startI: ref.startI }); kept.length = Math.min(kept.length, REF_KEPT + 1); }   // v63: kept, until the new one is built
+    ref = { snap: null, win: [], startI: sampleIdx, fitting: false, strong: !!strong }; if (occ) { occ.csHist = []; occ.csAt = []; occ.csum = 0; occ.cn = 0; occ.cont = null; }
+  }
   async function buildRef(r) {
     if (bg.length < 20) { status('The session reference needs background windows (Load background).'); return; }
     r.fitting = true; snapBusy++;
-    try { const snap = await runJobLimit('snap', { pos: r.win, neg: sample(bg.map(x => x.f), M.MAX_NEG, rng(r.startI)) }, null, SNAP_LIMIT_S); if (ref === r) { r.snap = snap; render(); } }
+    try { const snap = await runJobLimit('snap', { pos: r.win, neg: sample(bg.map(x => x.f), M.MAX_NEG, rng(r.startI)) }, null, SNAP_LIMIT_S); if (ref === r) { r.snap = snap;
+        // v63: a kept reference that already knows this hold adds nothing (two unlocks in one activity): drop it; then the newest REF_KEPT stay
+        const mean = a => a.reduce((x, y) => x + y, 0) / a.length; kept = kept.filter(k => mean(r.win.map(f => score(k.snap, f))) <= 0).slice(0, REF_KEPT); render(); } }
     catch (err) { status('Session reference failed: ' + err.message); }
     finally { r.fitting = false; snapBusy--; }
   }
@@ -1450,7 +1469,7 @@
     if (!occ) startOccasion(now);
     if (!occ.pickDone) occ.judged = false;   // unlocked before the models had decided: not a test of them
     occ.verified = true; occ.strong = true; occ.unlockAt = now; occ.pickDone = true;
-    if (holder === 'owner') { newRef(); session.anchorAt = now; DB.set('anchorAt', now); session.by = 'Strong unlock'; session.lastFor = now; session.lastForI = sampleIdx; session.votes = {}; sessSet('in', ''); }
+    if (holder === 'owner') { newRef(true); session.anchorAt = now; DB.set('anchorAt', now); session.by = 'Strong unlock'; session.lastFor = now; session.lastForI = sampleIdx; session.votes = {}; sessSet('in', ''); }
   }
   // how a pickup ended up, for the tables: signed in by the unlock or by the models, not recognised, or (shadow) what the models would have done
   const outcome = o => o.modelIn ? 'models: ' + o.modelIn + (o.strong ? '; then unlock' : '') : o.strong ? 'unlock' : o.judged ? (o.pickDone ? 'not recognised' : 'too short to judge')
@@ -1564,7 +1583,7 @@
     if (!chain || lastPutDown === null || wall - lastPutDown > CHAIN_RESET_S * 1000) newChain();
     const fade = lastPutDown === null ? 0 : Math.max(0, 1 - (wall - lastPutDown) / (CHAIN_RESET_S * 1000));
     const carry = chain.done > 0 ? Math.min(CARRY_MAX, chain.done) * fade : chain.done;
-    if (ref && wall - session.lastFor > REF_KEEP_S * 1000) ref = null;   // the reference is too old to speak for anyone
+    if (ref && wall - session.lastFor > REF_KEEP_S * 1000) { ref = null; kept = []; }   // the reference is too old to speak for anyone
     const judge = policy === 'models' && holder === 'owner' && anchored();   // the models judge this pickup
     occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, shadow: !!model && !judge, shadowDone: false, shadowBy: '', shadowS: null, strong: false, start: wall, end: null, verified: false, holder, person: personCode(),
       n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, lkHist: [], unlike: false, unlikeN: 0, recDoubt: null, over: false, nIn: 0, ceilN: 0, hz: [], held: 0, hsHist: [], gsHist: [], csHist: [], csAt: [], unlockAt: 0, changeAt: 0, modelIn: '' };
@@ -1670,7 +1689,9 @@
         } else occ.unlike = false;
         occ.hold = occ.over || occ.unlike || occ.recDoubt || !occ.nIn ? null : llrB(model.calib, occ.sum / occ.nIn, occ.nIn); fire('exHold', occ.hold); }
       if (holder === 'owner' && session.state === 'in' && ref && !ref.snap && !ref.fitting && ref.win.length < SNAP_WIN) { ref.win.push(f); if (ref.win.length === SNAP_WIN) buildRef(ref); }
-      else if (ref && ref.snap) { row.cs = score(ref.snap, f);   // someone else is scored against the reference too: it is what a stranger picking the phone up would meet
+      else if (ref && ref.snap) { row.cs = score(ref.snap, f); row.cref = 0;
+        if (refsOn) kept.slice(0, REF_KEPT).forEach((k, i) => { const v = score(k.snap, f); if (v > row.cs) { row.cs = v; row.cref = i + 1; } });   // v63: the reference that fits best speaks
+          // someone else is scored against the reference too: it is what a stranger picking the phone up would meet
  occ.csHist.push(row.cs); occ.csAt.push(row.wall); if (occ.csHist.length > 60) { occ.csHist.shift(); occ.csAt.shift(); } occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
       sessionStep('hold');
@@ -2409,7 +2430,7 @@
     ui.rDays.textContent = new Set(owner.map(x => new Date(x.t).toDateString())).size;
     ui.rModel.textContent = training ? 'training' : model ? (model.eer4 != null ? (100 * model.eer4).toFixed(0) + '% EER' : 'trained') : 'none';
     const hSub = !model ? 'Needs: ' + readyToTrain().why.join(', ') : occ && occ.n ? occ.n + ' window(s) in hand this pickup' + (occ.nIn ? ', mean score ' + (occ.sum / occ.nIn).toFixed(2) : '') + (occ.unlike ? '; unlike your own holds, so holding has no say' : '') + (occ.recDoubt ? '; your last pickups together score below your usual, so holding has no say' : '') + (occ.over ? '; over the ceiling (steadier than your holds): not counted' : occ.ceilN ? '; ' + occ.ceilN + ' over the ceiling, not counted' : '') : 'Waits for 5 s in hand';
-    const cSub = !occ || !ref ? 'Starts after a strong unlock; the reference is kept 10 min across put-downs' : !ref.snap ? 'Reference ' + ref.win.length + ' of ' + SNAP_WIN + ' windows' : occ.cont == null ? (model && model.ccalib ? 'Snapshot ready' : 'Snapshot ready, uncalibrated until trained') : occ.cn + ' window(s) against the snapshot';
+    const cSub = !occ || !ref ? 'Starts after a strong unlock; the reference is kept 10 min across put-downs' : !ref.snap ? 'Reference ' + ref.win.length + ' of ' + SNAP_WIN + ' windows' : occ.cont == null ? (model && model.ccalib ? 'Snapshot ready' : 'Snapshot ready, uncalibrated until trained') : occ.cn + ' window(s) against the snapshot' + (refsOn && kept.length ? ' (the best of ' + (1 + Math.min(kept.length, REF_KEPT)) + ' references)' : '');
     ui.experts.innerHTML =
       expertCard('Holding (grip, tilt, tremor)', occ ? occ.hold : null, hSub, !model) +
       expertCard('Continuity (same hold as your reference)', occ ? occ.cont : null, cSub, !(occ && ref && ref.snap)) +
@@ -2462,9 +2483,9 @@
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   function saveWindows() {
     const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'phone', 'scene', 'verified', 'enrolled',
-      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'like_pct', 'unlike', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
+      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'like_pct', 'unlike', 'cont_ref', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
     download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
-      r.holder, r.person, phoneId, r.scene || '', r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.lp == null ? '' : Math.round(r.lp), r.unlike ? 1 : 0, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
+      r.holder, r.person, phoneId, r.scene || '', r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.lp == null ? '' : Math.round(r.lp), r.unlike ? 1 : 0, r.cref == null ? '' : r.cref, ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
   // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
@@ -2583,7 +2604,11 @@
   const recBtn = document.getElementById('recBtn');
   const recShow = () => { recBtn.textContent = 'Pickup record vote: ' + (recOn ? 'on (experimental)' : 'off'); };
   recBtn.addEventListener('click', () => { recOn = !recOn; DB.set('recOn', recOn); recShow(); render(); });
+  const refsBtn = document.getElementById('refsBtn');
+  const refsShow = () => { refsBtn.textContent = 'Reference per activity: ' + (refsOn ? 'on (experimental)' : 'off'); };
+  refsBtn.addEventListener('click', () => { refsOn = !refsOn; if (!refsOn) kept = []; DB.set('refsOn', refsOn); refsShow(); render(); });
   recShow();
+  refsShow();
   const policyBtn = document.getElementById('policyBtn');
   const policyShow = () => { policyBtn.textContent = 'After a put-down: ' + (policy === 'models' ? 'models decide (experimental)' : 'Strong unlock every pickup'); };
   policyBtn.addEventListener('click', () => { policy = policy === 'models' ? 'unlock' : 'models'; DB.set('policy', policy); policyShow();
@@ -2654,6 +2679,7 @@
       if (await DB.get('noHand') === false) noHandOn = false; noHandShow();
       if (await DB.get('likeOn') === false) likeOn = false; likeShow();
       if (await DB.get('recOn') === false) recOn = false; recShow();
+      if (await DB.get('refsOn') === false) refsOn = false; refsShow();
       // v60: the last Strong unlock is remembered across a reload for the rest of its ANCHOR_KEEP_S. Until v59 it lived in the
       // page only, so after every reload the models were not asked about any pickup until the next unlock, and the page sat
       // at Locked beside 'looks like you' (seen on the phone, 2 Dec 2026). Not in the harness, whose clock is its own.
@@ -2711,6 +2737,7 @@
     walk() { return { model: !!gaitModel, nOwner: ownerWalk.length, bg: bgWalk.length, gait: occ ? occ.gait : null, seen: occ ? occ.gSeen : 0 }; },
     policy(p) { policy = p; },
     forget(cut) { return forgetSince(cut); },
+    refs(on) { if (on != null) { refsOn = !!on; if (!refsOn) kept = []; } return { on: refsOn, kept: kept.length, strong: ref ? !!ref.strong : null, snap: !!(ref && ref.snap) }; },
     record(on) { recOn = !!on; return recReady() ? holdNorm.bar : null; },
     rec() { return { on: recOn, bar: holdNorm ? holdNorm.bar : null, oof: model && model.oof ? model.oof.length : 0, doubt: occ ? occ.recDoubt : null, track: track.z.slice() }; },
     likely(on) { likeOn = !!on; likePrepare(); return !!like; },
