@@ -49,6 +49,10 @@
   .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .seg button { background: transparent; color: var(--ink); border: 1.5px solid var(--rule); padding: 10px 4px; font-size: 14px; }
   .seg button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+  #useType { width: 100%; box-sizing: border-box; font: inherit; font-size: 16px; padding: 10px; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--panel); color: var(--ink); margin: 8px 0; }
+  #useScroll { height: 46vh; overflow-y: auto; -webkit-overflow-scrolling: touch; border: 1.5px solid var(--rule); border-radius: 6px; padding: 10px 12px; background: var(--panel); }
+  #useScroll p { margin: 0 0 14px; color: var(--ink-2); line-height: 1.45; }
+  #actClock { font-variant-numeric: tabular-nums; }
   label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); flex: 1; min-width: 120px; }
   input[type=text] { font: inherit; font-size: 15px; padding: 9px 10px; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--panel); color: var(--ink); }
   [hidden] { display: none !important; }
@@ -253,6 +257,18 @@
 </details>
 
 <details>
+  <summary>Use test: scroll and type</summary>
+  <p class="note">For recordings of ordinary use. Tap a mark, then scroll the text or type in the box without putting the phone down; tap the mark again to clear it. The mark goes into the <b>scene</b> column of the samples and windows files and changes nothing else. Nothing you type is stored or read, and the models use no touch: only the phone's motion is recorded, as always.</p>
+  <div class="seg" id="actSeg">
+    <button data-act="scrolling" aria-pressed="false">Scrolling</button>
+    <button data-act="typing" aria-pressed="false">Typing</button>
+  </div>
+  <p class="note" id="actClock">no activity marked</p>
+  <textarea id="useType" rows="4" placeholder="Type here: anything at all. It is not stored." autocomplete="off"></textarea>
+  <div id="useScroll"></div>
+</details>
+
+<details>
   <summary>Pickups and saved files</summary>
   <p class="note">Mark this stretch (for recordings only). The mark is written into the samples and windows files as a <b>scene</b> column. It changes nothing else: not who the holder is, not what is learned, not what the models decide. Tap a mark again to clear it; the status at the top shows a mark that is on.</p>
   <div class="seg" id="sceneSeg">
@@ -311,7 +327,7 @@
 
 <script>
 (() => {
-  const VERSION = 61;
+  const VERSION = 62;
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
@@ -1069,7 +1085,7 @@
   // their names by hand, and a day later nobody could say who had held which phone. Each sample now carries the clock time,
   // the holder and the person; each phone makes itself a label once (phoneId) that goes into every file name and into the
   // samples and windows files; and a recording for someone else asks for initials every time it is opened.
-  let phoneId = '', contribCode = '', sceneNow = ''; const mark = { scene: '', place: '' };   // v60: sceneNow, the mark on the recording
+  let phoneId = '', contribCode = '', sceneNow = ''; const mark = { scene: '', place: '', act: '' }; let actSince = 0;   // v60: sceneNow, the mark on the recording
   const winLog = [];           // window rows for CSV
   let restBlock = [], calMode = false, calStartN = 0;
   const GCANDS = [];   // all 12 axis orders and signs tried by gyroCheck
@@ -1378,6 +1394,15 @@
   // Harness, 30 Nov 2026, with the six-window rule (owner same sitting / after a change of activity / strangers of 240):
   // 25 s 92% / 47% / 3; 27 s 93% / 48% / 3; 30 or 35 s 94% / 53% / 4 (one stranger signed in at 28 s). v44: 92% / 51% / 4.
   const CHECK_S = 25, PICKUP_S = 27, CONT_K = 4, CONT_SIGN_K = 3, REF_GRACE_S = 40, REF_KEEP_S = 600, ANCHOR_KEEP_S = 12 * 3600, WALK_BOOT_S = 120, VOTE_SPAN_S = 30;
+  // v62: continuity judges fresh windows only. Until v61 it took the last CONT_K scores of any age. After a change of holder the
+  // movement leaves some seconds without an eligible window, so the four it held were all from before the change and kept the
+  // session. Now only windows of the last CONT_FRESH_S seconds count (four in a row span 7.68 s; the rest is slack for timing);
+  // with fewer than two of them continuity says nothing: the session stays as it is and the CHECK_S clock runs on.
+  // Evidence, 6 Dec 2026 (ijepa/dense_flag.mjs, the rule replayed offline on the harness handovers, 19 owners): a stranger taking
+  // over is flagged 2.6 s sooner [1.8, 3.3] and signed out at a median of 24 s in place of 35 s (27 and 28 of 31 signed out);
+  // the steady owner is flagged as often (9 of 75 stretches) and the owner's own change of hold signs out as often (10 of 21).
+  // On the tester's own recorded scores (ijepa/stale_live.mjs, 9.6 min, 6 gaps) the two rules differ on 2 windows in 192.
+  const CONT_FRESH_S = 8.96;
   const dataS = i => (sampleIdx - i) / FS;
   let session = { state: 'out', lastFor: 0, lastForI: 0, why: '', by: '', anchorAt: 0, votes: {} }, sessLog = [];
   let ref = null;          // the session's reference: { snap, win, startI, fitting }
@@ -1412,7 +1437,7 @@
     session.state = state; if (why != null) session.why = why;
     sessLog.push({ t: nowMs(), state, why: why || '', by: session.by }); if (sessLog.length > 500) sessLog.shift();
   }
-  function newRef() { ref = { snap: null, win: [], startI: sampleIdx, fitting: false }; if (occ) { occ.csHist = []; occ.csum = 0; occ.cn = 0; occ.cont = null; } }
+  function newRef() { ref = { snap: null, win: [], startI: sampleIdx, fitting: false }; if (occ) { occ.csHist = []; occ.csAt = []; occ.csum = 0; occ.cn = 0; occ.cont = null; } }
   async function buildRef(r) {
     if (bg.length < 20) { status('The session reference needs background windows (Load background).'); return; }
     r.fitting = true; snapBusy++;
@@ -1468,7 +1493,8 @@
     // one continuity rule, on the calibrated evidence when there is a calibration: staying in needs it above 0 (more likely
     // the same holder than not), signing in needs 10 to 1. (v40 stayed on the raw score > 0, stricter than its own sign-in
     // rule: it recognised the owner and on the next window dropped the reference it had just used.)
-    const cK = occ.csHist.slice(-CONT_K), cal = model && model.ccalib;
+    const cAt = occ.csAt || [], cK = occ.csHist.filter((_, i) => now - cAt[i] <= CONT_FRESH_S * 1000).slice(-CONT_K), cal = model && model.ccalib;   // v62: fresh windows only
+    const quiet = !pending && kind === 'hold' && refOk && occ.csHist.length >= 2 && cK.length < 2;   // v62: a gap has left no two fresh windows to judge by
     const contStay = kind === 'hold' && refOk && cK.length >= 2 && (cal ? llrOf(cal, mean(cK), cK.length) > 0 : mean(cK) > 0);
     const contSign = kind === 'hold' && refOk && occ.csHist.length >= CONT_SIGN_K && !!(model && model.ccalib) &&
       llrB(model.ccalib, mean(occ.csHist.slice(-SIT_WIN)), Math.min(occ.csHist.length, SIT_WIN)) >= DECIDE;
@@ -1480,7 +1506,7 @@
     // to judge by, nothing has dropped, and the long-term models keep their usual span. Until v58 they were cut to the one
     // window since the reference, so for a few seconds after a model sign-in the banner read 'holding not sure' beside the
     // holding evidence that had just signed the owner in (seen on the phone, 2 Dec 2026).
-    const settling = !pending && refOk && cK.length < 2;
+    const settling = !pending && refOk && occ.csHist.length < 2;
     const since = pending ? occ.start - 1 : Math.max(now - VOTE_SPAN_S * 1000, refOk && !contFor && !settling ? occ.changeAt : 0);
     const lt = (hist, mdl, minFor, ceil) => {
       const r = hist.filter(e => e.t > since && !e.over).map(e => e.s).slice(-SIT_WIN);   // windows above the ceiling are no one's evidence
@@ -1512,6 +1538,7 @@
     if (v.cont === 'for' || ltFor || building || walkBoot) {
       session.lastFor = now; session.lastForI = sampleIdx; sessSet('in', '');
     } else if (against) sessionEnd('your long-term models say this is not you');
+    else if (quiet) { /* v62: continuity has nothing fresh to say: no change of state, and no fresh FOR either */ }
     else { if (occ.verified) enrolDoubt(); sessSet('check', null); }
   }
   // maturity: what the long-term holding model has to go on, and how often the models recognised the owner lately.
@@ -1540,7 +1567,7 @@
     if (ref && wall - session.lastFor > REF_KEEP_S * 1000) ref = null;   // the reference is too old to speak for anyone
     const judge = policy === 'models' && holder === 'owner' && anchored();   // the models judge this pickup
     occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, shadow: !!model && !judge, shadowDone: false, shadowBy: '', shadowS: null, strong: false, start: wall, end: null, verified: false, holder, person: personCode(),
-      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, lkHist: [], unlike: false, unlikeN: 0, recDoubt: null, over: false, nIn: 0, ceilN: 0, hz: [], held: 0, hsHist: [], gsHist: [], csHist: [], unlockAt: 0, changeAt: 0, modelIn: '' };
+      n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, noEnrol: false, lkHist: [], unlike: false, unlikeN: 0, recDoubt: null, over: false, nIn: 0, ceilN: 0, hz: [], held: 0, hsHist: [], gsHist: [], csHist: [], csAt: [], unlockAt: 0, changeAt: 0, modelIn: '' };
   }
   function endOccasion(wall) {
     if (!occ) return;
@@ -1644,7 +1671,7 @@
         occ.hold = occ.over || occ.unlike || occ.recDoubt || !occ.nIn ? null : llrB(model.calib, occ.sum / occ.nIn, occ.nIn); fire('exHold', occ.hold); }
       if (holder === 'owner' && session.state === 'in' && ref && !ref.snap && !ref.fitting && ref.win.length < SNAP_WIN) { ref.win.push(f); if (ref.win.length === SNAP_WIN) buildRef(ref); }
       else if (ref && ref.snap) { row.cs = score(ref.snap, f);   // someone else is scored against the reference too: it is what a stranger picking the phone up would meet
- occ.csHist.push(row.cs); if (occ.csHist.length > 60) occ.csHist.shift(); occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
+ occ.csHist.push(row.cs); occ.csAt.push(row.wall); if (occ.csHist.length > 60) { occ.csHist.shift(); occ.csAt.shift(); } occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
       sessionStep('hold');
     }
@@ -2538,11 +2565,17 @@
   noHandShow();
   // v60: a mark on the recording that touches nothing else. Three recordings of 2 Dec 2026 were saved under the wrong labels
   // because the only way to tag a stretch was to change the holder, which also changes what is stored and learned.
-  for (const [seg, key] of [['sceneSeg', 'scene'], ['placeSeg', 'place']]) for (const b of document.querySelectorAll('#' + seg + ' button')) b.addEventListener('click', () => {
-    mark[key] = mark[key] === b.dataset[key] ? '' : b.dataset[key]; sceneNow = [mark.place, mark.scene].filter(Boolean).join(' ');
+  for (const [seg, key] of [['sceneSeg', 'scene'], ['placeSeg', 'place'], ['actSeg', 'act']]) for (const b of document.querySelectorAll('#' + seg + ' button')) b.addEventListener('click', () => {
+    mark[key] = mark[key] === b.dataset[key] ? '' : b.dataset[key]; sceneNow = [mark.place, mark.scene, mark.act].filter(Boolean).join(' '); if (key === 'act') actSince = Date.now();
     for (const o of document.querySelectorAll('#' + seg + ' button')) o.setAttribute('aria-pressed', String(mark[key] === o.dataset[key]));
     render();
   });
+  // v62: the use test. A page in the background records nothing, so scrolling and typing have to happen here: a box of text to
+  // scroll and a box to type in, with a mark for each. Nothing typed is stored or read and no touch event is listened to; the
+  // marks only label the recording (the scene column), as the others do.
+  { const el = document.getElementById('useScroll'), t = ['A phone held in the hand is never quite still.', 'The hand that holds it moves a little with every breath.', 'Reading leaves the phone steadier than writing does.', 'Each press of a key gives the phone a small push.', 'A thumb drawn up the glass tilts it and lets it settle again.', 'What the page records is only how the phone moves.', 'Nothing typed here is kept.', 'Scroll at your usual pace, as you would read a long article.'];
+    let h = ''; for (let i = 1; i <= 260; i++) h += '<p>' + i + '. ' + t[i % t.length] + ' ' + t[(i * 3 + 5) % t.length] + '</p>'; el.innerHTML = h;
+    setInterval(() => { const s = Math.floor((Date.now() - actSince) / 1000); document.getElementById('actClock').textContent = mark.act ? mark.act + ' · ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') : 'no activity marked'; }, 500); }
   const likeBtn = document.getElementById('likeBtn');
   const likeShow = () => { likeBtn.textContent = 'Likeliness expert: ' + (likeOn ? 'on (experimental)' : 'off'); };
   likeBtn.addEventListener('click', () => { likeOn = !likeOn; DB.set('likeOn', likeOn); likeShow(); likePrepare(); render(); });
