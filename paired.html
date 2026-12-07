@@ -64,14 +64,14 @@
 <h1>Paired session <span class="ver" id="ver"></span></h1>
 
 <div id="setup">
-  <p class="sub">About nine minutes. Seated first, then the same tasks while walking. The page runs the sequence; follow the instructions on screen. Sit somewhere you can walk from.</p>
+  <p class="sub" id="setupSub">About nine minutes. Seated first, then the same tasks while walking. The page runs the sequence; follow the instructions on screen. Sit somewhere you can walk from.</p>
   <div class="row" style="margin-top:10px">
     <div style="flex:2"><label>Person code (no names)</label><input type="text" id="person" placeholder="e.g. p07" autocapitalize="off" autocomplete="off"></div>
     <div style="flex:1"><label>Session</label><input type="number" id="session" value="1" min="1"></div>
   </div>
   <div style="margin-top:10px"><label>Grip for typing (your own natural grip)</label><div class="opts" id="grips"></div><div class="hint" id="gripHint" style="margin-top:8px"></div></div>
   <div style="margin-top:10px"><label>Hand for swiping and scrolling</label><div class="opts" id="hands"></div></div>
-  <div class="check" style="margin-top:12px"><input type="checkbox" id="standing"><label for="standing" style="margin:0;font-size:15px;color:var(--ink)">Add a standing block after walking (optional)</label></div>
+  <div class="check" id="standingRow" style="margin-top:12px"><input type="checkbox" id="standing"><label for="standing" style="margin:0;font-size:15px;color:var(--ink)">Add a standing block after walking (optional)</label></div>
   <div class="row" style="margin-top:12px"><button class="primary" id="startBtn">Start session</button></div>
 </div>
 
@@ -83,6 +83,11 @@
   <div id="typeBox" class="hidden">
     <div class="task"><div class="target" id="target"></div><div class="typed" id="typed"></div></div>
     <canvas id="kb" style="margin-top:10px"></canvas>
+  </div>
+  <div id="ktypeBox" class="hidden">
+    <div class="task"><div class="target" id="ktarget"></div></div>
+    <textarea id="kfield" rows="4" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Tap here and type with your normal keyboard" style="margin-top:10px;width:100%;font:inherit;font-size:19px;padding:10px 12px;border:1.5px solid var(--rule);border-radius:6px;background:var(--panel);color:var(--ink)"></textarea>
+    <p class="sub" style="text-align:center;margin-top:8px" id="ktimer"></p>
   </div>
   <div id="scrollBox" class="hidden"><div id="article" data-target="article"><div id="articleInner"></div></div></div>
   <div id="swipeBox" class="hidden"><div id="cards" data-target="card"><div class="guide" id="guideStart"></div><div class="guide ring" id="guideEnd"></div><div class="arrow" id="arrow"></div><div id="cardPrompt"></div><div class="cnt" id="cardCount"></div></div></div>
@@ -100,7 +105,11 @@
 
 <script>
 (() => {
-  const VERSION = 5;
+  const VERSION = 6;
+  // v6: a short seated session for volunteers (?short): handling with no touch, typing on the phone's own keyboard, scrolling,
+  // swiping; about four minutes. And every motion sample now carries acceleration WITH gravity as well (the identity page's
+  // features need the tilt of the hold; until v5 only acceleration without gravity was saved).
+  const SHORT = /[?&]short\b/.test(location.search), HANDLE_S = 30, KTYPE_S = 75;
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);
   const MIN_SWIPE = 150, TRAVEL = 220;   // px: minimum travel to count, and the fixed guide distance shown on the card (held constant from v4 on)
   const SENTENCE = 'the quick brown fox jumps over the lazy dog';
@@ -112,16 +121,16 @@
 
   const $ = id => document.getElementById(id);
   const ui = {};
-  for (const id of ['setup', 'run', 'done', 'saveImuBtn', 'saveEvBtn', 'person', 'session', 'grips', 'gripHint', 'hands', 'standing', 'startBtn', 'banner', 'phaseName', 'phaseSub', 'countdown', 'stillBox', 'stillTimer', 'stillText', 'typeBox', 'target', 'typed', 'kb', 'scrollBox', 'article', 'articleInner', 'swipeBox', 'cards', 'arrow', 'cardPrompt', 'cardCount', 'guideStart', 'guideEnd', 'skipBtn', 'abortBtn', 'saveStatus', 'status', 'ver', 'doneSub']) ui[id] = $(id);
+  for (const id of ['setup', 'run', 'done', 'saveImuBtn', 'saveEvBtn', 'person', 'session', 'grips', 'gripHint', 'hands', 'standing', 'startBtn', 'banner', 'phaseName', 'phaseSub', 'countdown', 'stillBox', 'stillTimer', 'stillText', 'typeBox', 'target', 'typed', 'kb', 'scrollBox', 'article', 'articleInner', 'swipeBox', 'cards', 'arrow', 'cardPrompt', 'cardCount', 'guideStart', 'guideEnd', 'skipBtn', 'abortBtn', 'saveStatus', 'status', 'ver', 'doneSub', 'ktypeBox', 'ktarget', 'kfield', 'ktimer', 'setupSub', 'standingRow']) ui[id] = $(id);
   const status = m => { ui.status.textContent = m; };
   const nowMs = e => (e && e.timeStamp && e.timeStamp < 1e12) ? e.timeStamp : performance.now();
 
   // ---------- state ----------
   let grip = 'one_right', hand = 'right_thumb', running = false, wakeLock = null;
-  const imu = [];            // [t_ms, ax, ay, az, gx, gy, gz]
+  const imu = [];            // [t_ms, ax, ay, az, gx, gy, gz, agx, agy, agz]   (agx.. = acceleration with gravity, v6)
   const events = [];         // rows for events.csv
   let phase = '', posture = '', lastImuT = null, motionCount = 0, stillRateSamples = [];
-  const counts = { taps: 0, keys: 0, strokes: 0, gaps: 0 };
+  const counts = { taps: 0, keys: 0, strokes: 0, gaps: 0, inputs: 0 };
   const phaseDurations = {};
   let seq = [], seqIdx = -1, phaseTimer = null, tickTimer = null, phaseStartT = 0;
   let text = '', sentenceIdx = 0, swipeCount = 0, swipeDir = 'left', strokeStart = null;
@@ -139,8 +148,9 @@
     const t = nowMs(e);
     if (lastImuT !== null && t - lastImuT > GAP_MS) { counts.gaps++; ev('gap', e, { key: Math.round(t - lastImuT) }); }
     lastImuT = t; motionCount++;
-    imu.push([t, a.x, a.y, a.z, r ? r.alpha : 0, r ? r.beta : 0, r ? r.gamma : 0]);
-    if (phase.startsWith('still') && stillRateSamples.length < 2000) stillRateSamples.push(t);
+    const g = e.accelerationIncludingGravity;
+    imu.push([t, a.x, a.y, a.z, r ? r.alpha : 0, r ? r.beta : 0, r ? r.gamma : 0, g ? g.x : null, g ? g.y : null, g ? g.z : null]);
+    if ((phase.startsWith('still') || SHORT) && stillRateSamples.length < 2000) stillRateSamples.push(t);
   }
   document.addEventListener('visibilitychange', () => { if (running && document.hidden) { counts.gaps++; ev('gap', null, { key: 'hidden' }); } });
 
@@ -274,16 +284,19 @@
   // ---------- sequence ----------
   function buildSeq() {
     const block = p => [['still_' + p, p, 'still'], ['type_' + p, p, 'type'], ['scroll_' + p, p, 'scroll'], ['swipe_' + p, p, 'swipe']];
+    if (SHORT) { seq = [['handle_sit', 'sit', 'handle'], ['ktype_sit', 'sit', 'ktype'], ['scroll_sit', 'sit', 'scroll'], ['swipe_sit', 'sit', 'swipe']]; return; }
     seq = [...block('sit'), ...block('walk')];
     if (ui.standing.checked) seq.push(...block('stand'));
   }
   const INSTR = {
+    handle: { sit: 'Without touching the screen: put the phone down on the table, pick it up and look at it, shift it in your hand, put it down again. Keep doing that until the timer ends.' },
+    ktype: { sit: 'Tap the box, then type the sentence with your normal keyboard, again and again, until the timer ends. Typos are fine.' },
     still: { sit: 'Sit and hold the phone as if reading. Do nothing for 30 seconds.', walk: 'Walk at your normal pace holding the phone as if about to use it.', stand: 'Stand and hold the phone as if reading. Do nothing.' },
     type: { sit: 'Type the sentence three times. Typos are fine.', walk: 'Keep walking and type the sentence three times.', stand: 'Type the sentence three times.' },
     scroll: { sit: 'Read the article, scrolling with your thumb as you normally would, for 60 seconds.', walk: 'Keep walking and read the article, scrolling naturally.', stand: 'Read the article, scrolling naturally.' },
     swipe: { sit: 'Swipe across the card in the direction shown, long unhurried strokes, 40 times.', walk: 'Keep walking and swipe across the card as shown, 40 times.', stand: 'Swipe across the card as shown, 40 times.' },
   };
-  function showBox(kind) { for (const b of ['stillBox', 'typeBox', 'scrollBox', 'swipeBox']) ui[b].classList.add('hidden'); if (kind) ui[kind + 'Box'].classList.remove('hidden'); }
+  function showBox(kind) { for (const b of ['stillBox', 'typeBox', 'ktypeBox', 'scrollBox', 'swipeBox']) ui[b].classList.add('hidden'); if (kind) ui[(kind === 'handle' ? 'still' : kind) + 'Box'].classList.remove('hidden'); }
   function startNext() {
     seqIdx++;
     if (seqIdx >= seq.length) { finishSession(); return; }
@@ -300,7 +313,8 @@
     phase = name; posture = post; phaseStartT = performance.now();
     ev('phase_start', null, { key: name });
     showBox(kind);
-    if (kind === 'still') { ui.stillText.textContent = INSTR.still[post]; let left = STILL_S; ui.stillTimer.textContent = left; tickTimer = setInterval(() => { left--; ui.stillTimer.textContent = left; if (left <= 0) endPhase(); }, 1000); }
+    if (kind === 'ktype') { ui.kfield.value = ''; ui.ktarget.textContent = SENTENCE; let left = KTYPE_S; ui.ktimer.textContent = left + ' s left'; tickTimer = setInterval(() => { left--; ui.ktimer.textContent = left + ' s left'; if (left <= 0) endPhase(); }, 1000); }
+    if (kind === 'still' || kind === 'handle') { ui.stillText.textContent = INSTR[kind][post]; let left = kind === 'handle' ? HANDLE_S : STILL_S; ui.stillTimer.textContent = left; tickTimer = setInterval(() => { left--; ui.stillTimer.textContent = left; if (left <= 0) endPhase(); }, 1000); }
     if (kind === 'type') { text = ''; sentenceIdx = 0; activeKeys.clear(); pressed.clear(); layout = null; buildLayout(); drawKb(); renderType(); phaseTimer = setTimeout(endPhase, TYPE_MAX_S * 1000); }
     if (kind === 'scroll') { sc.max = Math.max(0, ui.articleInner.scrollHeight - ui.article.clientHeight); setScroll(0, null); phaseTimer = setTimeout(endPhase, SCROLL_S * 1000); }
     if (kind === 'swipe') { swipeCount = 0; swipePlan = []; nextSwipePrompt(); phaseTimer = setTimeout(endPhase, SWIPE_MAX_S * 1000); }
@@ -309,6 +323,7 @@
     if (!phase) return;
     clearTimeout(phaseTimer); clearInterval(tickTimer); phaseTimer = null; tickTimer = null;
     if (sc.raf) { cancelAnimationFrame(sc.raf); sc.raf = null; } sc.drag = null; sc.v = 0;
+    if (phase.startsWith('ktype')) ui.kfield.blur();   // the keyboard goes away before the next phase is laid out
     phaseDurations[phase] = Math.round(performance.now() - phaseStartT);
     ev('phase_end', null, { key: phase });
     phase = '';
@@ -346,7 +361,7 @@
     window.removeEventListener('devicemotion', onMotion);
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     ui.run.classList.add('hidden'); ui.done.classList.remove('hidden');
-    ui.doneSub.textContent = imu.length + ' motion samples, ' + counts.keys + ' keys, ' + counts.strokes + ' strokes, ' + counts.gaps + ' gaps.';
+    ui.doneSub.textContent = imu.length + ' motion samples, ' + (counts.keys + counts.inputs) + ' keys, ' + counts.strokes + ' strokes, ' + counts.gaps + ' gaps.';
   }
   function rateHz() {
     if (stillRateSamples.length < 20) return null;
@@ -355,7 +370,7 @@
   }
   function meta() {
     return { version: VERSION, person: ui.person.value.trim(), session: Number(ui.session.value), date: new Date().toISOString(), grip, swipe_hand: hand, device: navigator.userAgent, os: navigator.platform || '',
-      rate_hz: rateHz(), phase_durations_ms: phaseDurations, counts, imu_samples: imu.length, events: events.length, sentence: SENTENCE, standing_block: ui.standing.checked, viewport: [window.innerWidth, window.innerHeight] };
+      rate_hz: rateHz(), phase_durations_ms: phaseDurations, counts, imu_samples: imu.length, events: events.length, sentence: SENTENCE, short: SHORT, standing_block: ui.standing.checked, viewport: [window.innerWidth, window.innerHeight] };
   }
   function download(name, textData) {
     const blob = new Blob([textData], { type: 'text/csv' }); const a = document.createElement('a');
@@ -366,15 +381,15 @@
   function saveImu() {
     const [prefix, m] = prefixName();
     const f = (v, d) => v == null || v === '' || !isFinite(v) ? '' : Number(v).toFixed(d);
-    const rows = ['t_ms,ax,ay,az,gx,gy,gz'];
-    for (const s of imu) rows.push([s[0].toFixed(1), f(s[1], 4), f(s[2], 4), f(s[3], 4), f(s[4], 3), f(s[5], 3), f(s[6], 3)].join(','));
+    const rows = ['t_ms,ax,ay,az,gx,gy,gz,agx,agy,agz'];
+    for (const s of imu) rows.push([s[0].toFixed(1), f(s[1], 4), f(s[2], 4), f(s[3], 4), f(s[4], 3), f(s[5], 3), f(s[6], 3), f(s[7], 4), f(s[8], 4), f(s[9], 4)].join(','));
     rows.push('# meta ' + JSON.stringify(m));
     download(prefix + 'imu.csv', rows.join('\n'));
     ui.saveStatus.textContent = prefix + 'imu.csv offered (' + imu.length + ' samples, about ' + Math.round(rows.join('\n').length / 1024) + ' kB). Now tap 2.';
   }
   function saveEvents() {
     const [prefix, m] = prefixName();
-    const cols = ['t_ms', 'phase', 'posture', 'kind', 'x_px', 'y_px', 'x_frac', 'y_frac', 'pointer_id', 'pressure', 'width', 'height', 'target', 'key', 'row', 'col', 'scroll_y'];
+    const cols = ['t_ms', 'phase', 'posture', 'kind', 'x_px', 'y_px', 'x_frac', 'y_frac', 'pointer_id', 'pressure', 'width', 'height', 'target', 'key', 'row', 'col', 'scroll_y', 'len'];
     const constant = {};
     for (const c of ['pressure', 'width', 'height']) { const vals = new Set(events.filter(e => e[c] != null).map(e => Math.round(e[c] * 100))); constant[c] = vals.size <= 1; }
     m.contact_columns_blanked = Object.keys(constant).filter(c => constant[c]);
@@ -385,6 +400,10 @@
     download(prefix + 'events.csv', rows.join('\n'));
     ui.saveStatus.textContent = prefix + 'events.csv offered (' + events.length + ' events). Both files can be saved again from these buttons.';
   }
+  // the phone's own keyboard gives the page no touches: only that something was typed, and when. What was typed is not saved.
+  ui.kfield.addEventListener('input', e => { if (phase.startsWith('ktype')) { counts.inputs++; ev('input', e, { key: e.inputType || '', target: 'field', len: ui.kfield.value.length }); } });
+  for (const k of ['focus', 'blur']) ui.kfield.addEventListener(k, e => { if (running) ev('field_' + k, e, { target: 'field' }); });
+  if (SHORT) { ui.setupSub.textContent = 'About four minutes, sitting down. The page runs four short tasks; follow the instructions on screen. It records only how the phone moves and when the screen is touched, never what you type.'; ui.standingRow.classList.add('hidden'); }
   ui.startBtn.addEventListener('click', startSession);
   // two taps within two seconds; a single stray tap only arms the button
   function armed(btn, label, action) {
