@@ -332,11 +332,19 @@
   <p class="note">How it works. Samples arrive at about 60 per second and are resampled to 50 per second (gyro in rad/s; face up, the screen axis reads +9.81). Rest calibration: whenever the phone lies flat and still for a second, that second is used to estimate the accelerometer gain and the gyro bias; at least 10 such seconds are needed. Context gate, every 0.24 s: on a surface, held flat, in hand, walking, moving. A pickup ends when the phone has been on a surface for 2 s, or lying flat or on a surface for 10 s (a lap, a cushion); the next pickup starts when it is clearly lifted. Holding expert: every 5.12 s window in hand (not walking) gives 130 features (per-axis statistics and band energies, grip, tilt, tremor and coupling), with the sensor noise raised to the level of the background, and is scored by a logistic model trained on this phone: your windows against other people&#39;s (the background). Your windows come only from pickups confirmed by a Strong unlock (passkey with Face ID, Touch ID or the device code) while you are signed in; a pickup in which the session comes to doubt who is holding the phone stops teaching the models, and its last four windows are discarded. Continuity expert: the first held windows after a Strong unlock form a reference of that hold. It is kept across put-downs for 10 minutes after an expert last spoke for you, and taken again at each Strong unlock and when your holding model signs you in after a put-down. It can speak for you, never against: a new position looks the same as a new person. It has no vote yet. No hand (v51, experimental, this phone only): when the fast rotation is small for the vibration there is and the slow rotation is almost nil for about five seconds, the phone is taken to be propped up with no hand on it; such windows are not scored or learned and the pickup ends after three seconds more. Setup has a switch for it, and a button that forgets what was learned in the last hours. Ceiling (v50): when the last three holding scores average more than 2.5 spreads above your enrolled average, the hold is steadier than any you enrolled (a phone propped up with no hand on it scored that way): the holding model does not count or vouch for it, and the pickup stops teaching. Track record (v48; shown in the live panel as the Pickup record from v49; no vote): each pickup's holding scores (its first six windows, two at least) are averaged, and the last three pickups by the same holder since your last Strong unlock are averaged again and saved with the pickups. Separate pickups are fresh looks at the holder, so three say more than one; it cannot speak for a single pickup. It has no vote yet. Evidence: window scores become a figure on a log scale (+2.3 or more counts as a vote for you, −2.3 or less as a vote against) through a calibration that leaves out a whole day of yours at a time (a pickup, while there is one day) and takes the background people as everyone else. It is not the odds against a real person holding your phone: someone recorded the way you are looks more like you than the background people do. One window can show at most 1.5, 20 s about 4, one expert at most 4.2. Sessions: a Strong unlock signs you in. While you are signed in, continuity has the final say: as long as your hold matches the reference you stay signed in. When it stops matching, the page shows checking and your long-term models cannot vouch for you (they are not yet proven against other people on a phone); if the hold does not match again within 25 s you are signed out and need a Strong unlock. A long-term vote against you signs you out at once unless continuity still agrees, and putting the phone down always signs you out. A model may vote against a holder only once it has 8 days of your data. After a put-down (Setup: After a put-down): either every pickup needs a Strong unlock (the default); or, as an experiment, your models judge each new pickup for up to 27 s and sign you in if one of them votes for you (the holding model on its own needs six windows, about 18 s of still holding; the same hold as before the put-down needs three), for 12 hours after a Strong unlock. Swipes and walking are scored and shown but do not vote yet; walking is scored only while you walk straight on with the phone held up, and while it is learning you stay signed in for 2 minutes of walking after an unlock. With Someone else selected nothing is learned as you and nobody is signed in: their windows are kept as background for this phone, and the page records whether your models would have signed them in.</p>
 </details>
 
-<script>
-(() => {
-  const VERSION = 67;   // v67: a Typing tile in the mixture diagram (tested offline, no expert on the page); nothing else changed
-  const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
-  const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
+<script id="mixture">
+// The mixture of experts: capture, calibration, the context gate, pickups, the experts, the session and training.
+// This block can see nothing of the page: no screen, no storage, no sensors. A host makes it with TremorMixture(host)
+// and from then on feeds it motion (onMotion), reports a Strong unlock (sessionStart) and listens.
+//   host.on.<event>   the host's listeners: change (something to redraw), message (text), evidence (expert, value),
+//                     live (rate measured), calibration (seconds, or null when done), pickupEnd (the pickup), window (row),
+//                     swipe (row), quarantine (the days set aside changed)
+//   host.store        get(key), set(key, value), addWins(rows), allWins(), deleteWins(test): each returns a promise
+//   host.told         who is holding, a label for learning and for saved rows only: holder, person, scene, act, reading, away
+//   host.spawn(text)  starts a worker from source text (without it training runs in line and swipes are not detected)
+//   host.harness, host.contrib, host.ios, host.search, host.source, host.version, host.performance: how it is being run
+// What the host gets back is at the end of the block: the operations, four settings, and the insides to look at.
+window.TremorMixture = function (host) {
 
   // ---------- constants ----------
   const FS = 50, DT = 1 / FS, WIN = 256, HOP = 128, MAX_GAP_S = 0.1;   // 50 Hz grid, 5.12 s windows, a gap > 100 ms breaks the stream
@@ -389,7 +397,6 @@
   const CHAIN_RESET_S = 120;                                  // put down longer than this: evidence starts afresh
   const MIN_OCC = 3, MIN_WIN = 24, MIN_BG_PEOPLE = 4;         // before a model is trained (model constants: mathsLib)
   const DEFAULT_RHO = 0.7;                                    // holding vs continuity correlation until measured
-  const WARN_OTHERS = 3;                                      // other people recorded on this phone below which the page warns that the models are unproven here
   const DECIDE = Math.log(10);                                // verdict threshold on summed evidence
   const RHO_GAIT = 0.5;                                       // gait vs the other experts (same hand and phone, different motion)
   const RHO_SWIPE = 0.6;                                      // swipe vs holding evidence correlation used in fusion
@@ -488,11 +495,9 @@
   })();
 
   // ---------- context gate (rules and thresholds from context.html v7, run on the 50 Hz stream) ----------
-  const SURFACE_LF = 0.04, SURFACE_TREMOR = 0.2, MOVING_LF = 0.6, VEHICLE_LF_MAX = 1.0, VEHICLE_GYRO = 2.0, VEHICLE_TC = 8;
-  const STILL_GYRO_MAX = 2.0, SWING_LF = 2.5, WALK_MIN_LF = 0.7, WALK_HOLD = 2, MOVING_GYRO = 6, FLAT_ANGLE = 18, SWING_TILT = 7;
+  const SURFACE_LF = 0.04, SURFACE_TREMOR = 0.2, VEHICLE_LF_MAX = 1.0, VEHICLE_GYRO = 2.0, VEHICLE_TC = 8;
+  const SWING_LF = 2.5, WALK_MIN_LF = 0.7, WALK_HOLD = 2, FLAT_ANGLE = 18, SWING_TILT = 7;
   const HELD_LF_MAX = 0.8;    // identity: in hand while movement (0.3-4 Hz) stays below this; seated H-MOG use: 95% below 0.72 m/s^2
-  const CTX_NAME = { surface: 'On a surface', still: 'In hand', flat: 'Held flat', lying: 'Lying on back', moving: 'Hand moving',
-    walk_held: 'Walking', walk_swing: 'Walking, swinging', vehicle: 'Vehicle', propped: 'Propped, no hand', none: '' };
   const TICK = 12;   // samples per context tick (0.24 s)
 
   // ===== FEATURES-BEGIN: JS port of ijepa train.handcrafted (60) + hmog_grip.grip_feats 'nodev' (70); parity: ijepa/identity_parity.py =====
@@ -1005,7 +1010,7 @@
   function getWorker() {
     if (worker !== null) return worker;
     try {
-      worker = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' })));
+      worker = host.spawn(WORKER_SRC);
       worker.onmessage = e => {
         const j = jobs.get(e.data.id); if (!j) return;
         if (e.data.progress) { if (j.progress) j.progress(e.data.progress); return; }
@@ -1031,68 +1036,17 @@
     return new Promise((res, rej) => { const id = ++jobSeq; jobs.set(id, { res, rej, progress }); w.postMessage({ id, job, args }); });
   }
 
-  // ---------- storage (IndexedDB: 'kv' for settings and the model, 'win' for windows) ----------
-  const DB = (() => {
-    let dbp = null;
-    const open = () => dbp || (dbp = new Promise((res, rej) => {
-      const r = indexedDB.open('tremor-identity', 1);
-      r.onupgradeneeded = () => { r.result.createObjectStore('kv'); r.result.createObjectStore('win', { autoIncrement: true }); };
-      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
-    }));
-    const tx = async (store, mode, fn) => { const db = await open(); return new Promise((res, rej) => {
-      const t = db.transaction(store, mode), s = t.objectStore(store); let out; const r = fn(s);
-      if (r) r.onsuccess = () => { out = r.result; };
-      t.oncomplete = () => res(out); t.onerror = () => rej(t.error); }); };
-    return {
-      get: k => tx('kv', 'readonly', s => s.get(k)),
-      set: (k, v) => tx('kv', 'readwrite', s => s.put(v, k)),
-      addWins: rows => tx('win', 'readwrite', s => { for (const r of rows) s.add(r); }),
-      allWins: () => tx('win', 'readonly', s => s.getAll()),
-      deleteWins: pred => tx('win', 'readwrite', s => { const c = s.openCursor(); c.onsuccess = () => { const cur = c.result; if (cur) { if (pred(cur.value)) cur.delete(); cur.continue(); } }; }),
-    };
-  })();
-
-  // ---------- state ----------
-  const $ = id => document.getElementById(id);
-  const ui = { start: $('startBtn'), unlock: $('unlockBtn'), hand: $('handBtn'), banner: $('banner'), verdict: $('verdict'), verdictSub: $('verdictSub'),
-    rCtx: $('rCtx'), rOcc: $('rOcc'), rWin: $('rWin'), rEnrol: $('rEnrol'), rDays: $('rDays'), rModel: $('rModel'), rCal: $('rCal'), experts: $('experts'),
-    hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), runState: $('runState'), warn: $('warn'), nextTitle: $('nextTitle'), nextSub: $('nextSub'), nextProg: $('nextProg'),
-    nextBar: $('nextBar'), nextBtn: $('nextBtn'), checks: $('checks'), testBtn: $('testBtn'), testRes: $('testRes'), testBody: $('testBody'),
-    testCsv: $('testCsvBtn'), tapStart: $('tapStart'),
-    occBody: document.querySelector('#occTable tbody'), winCsv: $('winCsvBtn'), smpCsv: $('smpCsvBtn'), occCsv: $('occCsvBtn'), swCsv: $('swCsvBtn'),
-    cal: $('calBtn'), reg: $('regBtn'), bg: $('bgBtn'), bgFile: $('bgFile'), train: $('trainBtn'), diag: $('diag'), dataDiag: $('dataDiag'),
-    delOwner: $('delOwnerBtn'), delBg: $('delBgBtn'), ver: $('ver'), signin: $('signin'), nameIn: $('nameIn'), signBtn: $('signBtn'), signOut: $('signOutBtn') };
-  let userName = '';
-  const status = m => { ui.status.textContent = m; };
-
   // gyro axes: which of rotationRate (alpha, beta, gamma) is the phone's x, y, z. The spec (and Chrome) has alpha about z,
   // beta about x, gamma about y; Safari passes iOS's x, y, z through as alpha, beta, gamma. gyroCheck confirms or corrects it.
-  const GMAP_DEFAULT = IOS ? [0, 1, 2] : [1, 2, 0];
-  let calib = { restS: [], noiseS: [], gain: 1, bias: [0, 0, 0], accelSign: IOS ? -1 : 1, gmap: GMAP_DEFAULT, gsign: 1 };   // restS: [|g|, gx, gy, gz] per rest second
+  const GMAP_DEFAULT = host.ios ? [0, 1, 2] : [1, 2, 0];
+  let calib = { restS: [], noiseS: [], gain: 1, bias: [0, 0, 0], accelSign: host.ios ? -1 : 1, gmap: GMAP_DEFAULT, gsign: 1 };   // restS: [|g|, gx, gy, gz] per rest second
   let holdNorm = null, track = { key: '', z: [], t: [] };   // the track record (v48; shown from v49; no vote): the owner's own holding scores to standardise by; the current run of pickups (t: when each began, for the display)
-  let cred = null, model = null, owner = [], bg = [];   // owner / bg: windows {person, occ, t, f}
-  // red-team harness (ijepa/redteam_*.py + scratch driver): with ?harness in the URL the page's clock and motion input are
-  // driven by window.__H, so simulated pickups run through this exact code faster than real time. Off in normal use.
-  const HARNESS = /[?&]harness\b/.test(location.search);
-  // v56: recording for someone else's background. Opened with ?contribute the page asks for nothing but initials, a flat
-  // rest and four holds, and saves the windows (what Load background reads on the other phone) and the raw samples. No
-  // passkey, no background file, no model, nothing learned. Why: the background on a phone has been people recorded
-  // elsewhere on other phones, and a model taught against them partly learns the recording, not the person (1 Dec 2026,
-  // ijepa/moe_candidates: strangers on the owner's phone accepted about 56% of the time with the Oxford background, about
-  // 2% with a background from the owner's own source). People recorded through this page are the matching background.
-  const CONTRIB = /[?&]contribute\b/.test(location.search), CONTRIB_HOLDS = 4;
-  let contrib = { holds: 0, saved: 0 };
-  let hClock = null, lastVerdict = { ch: null, cur: null, prior: 0 };
+  let model = null, owner = [], bg = [];   // owner / bg: windows {person, occ, t, f}
+  let hClock = null;
   function nowMs() { return hClock !== null ? hClock : Date.now(); }
-  let holder = 'owner';
-  let running = false, measuring = false, intervals = [], lastEvT = null, gotEvents = false, noEventTimer = null, wakeLock = null, rateHz = 0;
+  let measuring = false, intervals = [], lastEvT = null, gotEvents = false, rateHz = 0;
   let prev = null, gridT = null, sampleIdx = 0, segBuf = null, ctxBuf = null;
   const samples = [];          // [i, t, ax, ay, az, gx, gy, gz, ctx, wall ms, holder, person]
-  // v57: every saved recording says who and where. On 30 Nov 2026 three samples files were told apart only by words added to
-  // their names by hand, and a day later nobody could say who had held which phone. Each sample now carries the clock time,
-  // the holder and the person; each phone makes itself a label once (phoneId) that goes into every file name and into the
-  // samples and windows files; and a recording for someone else asks for initials every time it is opened.
-  let phoneId = '', contribCode = '', sceneNow = ''; const mark = { scene: '', place: '', act: '' }; let actSince = 0;   // v60: sceneNow, the mark on the recording
   const winLog = [];           // window rows for CSV
   let restBlock = [], calMode = false, calStartN = 0;
   const GCANDS = [];   // all 12 axis orders and signs tried by gyroCheck
@@ -1103,11 +1057,13 @@
   let ctx = 'none', tickN = 0, tNow = 0, quietBuf = [], quiet = null, restG = null, offSince = null;
   // pickups
   let flatSince = null, occ = null, chain = null, surfaceSince = null, lastPutDown = null, history = [], training = false;
-  let noHandOn = !HARNESS || /[?&]nohand\b/.test(location.search), noHand = false, nhEma = 0, propSince = null;   // v51: the no-hand rule
+  let noHandOn = !host.harness || /[?&]nohand\b/.test(host.search), noHand = false, nhEma = 0, propSince = null;   // v51: the no-hand rule
+  const tell = (ev, a, b) => { const f = host.on[ev]; if (f) f(a, b); };
+  const saved = host.store;
 
   // ---------- capture: devicemotion -> 50 Hz grid in the training convention ----------
   function onMotion(e) {
-    const t = ((e.timeStamp && e.timeStamp < 1e12) ? e.timeStamp : performance.now()) / 1000;
+    const t = ((e.timeStamp && e.timeStamp < 1e12) ? e.timeStamp : host.performance.now()) / 1000;
     const ag = e.accelerationIncludingGravity, r = e.rotationRate;
     if (!ag || ag.x == null) return;
     gotEvents = true;
@@ -1141,7 +1097,7 @@
       const a = (grid100T - prev.t) / (t - prev.t);
       const row = [grid100T];
       for (let k = 0; k < 6; k++) { const x = prev.v[k] + a * (cur.v[k] - prev.v[k]); const y = k < 3 ? x * calib.gain : x - calib.bias[k - 3]; swChunk.push(y); row.push(y); }
-      row.push(ctx, rd.open ? 1 : 0); rec100.push(row); if (rec100.length > REC100_MAX) rec100.splice(0, rec100.length - REC100_MAX);
+      row.push(ctx, host.told.reading); rec100.push(row); if (rec100.length > REC100_MAX) rec100.splice(0, rec100.length - REC100_MAX);
       grid100T += 0.01;
     }
     swipeFlush(false);
@@ -1157,9 +1113,9 @@
     const med = intervals[Math.floor(intervals.length / 2)];
     rateHz = Math.round(med > 0 ? 1 / med : 0);
     measuring = false; lastEvT = null; prev = null;
-    status('Live. Delivered rate ' + rateHz + ' samples/s, resampled to 50.' + (rateHz < 45 ? ' Below 50: the 15 to 25 Hz content is missing, results will be worse.' : ''));
-    ui.cal.disabled = false; ui.unlock.disabled = !cred; ui.hand.disabled = false;
-    render();
+    tell('message', 'Live. Delivered rate ' + rateHz + ' samples/s, resampled to 50.' + (rateHz < 45 ? ' Below 50: the 15 to 25 Hz content is missing, results will be worse.' : ''));
+    tell('live');
+    tell('change');
   }
 
   // this phone's noise per axis (median over rest seconds, calibrated units); none measured yet: taken as 0 (full reference)
@@ -1186,7 +1142,7 @@
     ctxSample(c, hasLin ? raw.slice(6, 9) : null);
     if (++tickN % TICK === 0) ctxTick();
     const i = sampleIdx++;
-    samples.push([i, t, ...c, ctx, nowMs(), holder, personCode(), sceneNow]);
+    samples.push([i, t, ...c, ctx, nowMs(), host.told.holder, host.told.person, host.told.scene]);
     if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
     if (!segBuf) { segBuf = { i0: i, ch: [[], [], [], [], [], []] }; ctxBuf = []; }
     for (let k = 0; k < 6; k++) segBuf.ch[k].push(c[k]);
@@ -1208,8 +1164,8 @@
     const gn = Math.hypot(m[0], m[1], m[2]);
     if (Math.abs(m[2]) / (gn + 1e-9) > 0.9 && Math.hypot(...sd) < 0.15) {
       if (calMode && m[2] < 0) {   // told to lie face up, z reads negative: the accelerometer sign is the other way round
-        calib.accelSign *= -1; calib.restS = []; calStartN = 0; ui.cal.textContent = 'Calibrating 0 of 15 s';
-        status('Accelerometer sign flipped (face-up check). Keep the phone still for 15 s more.'); return;
+        calib.accelSign *= -1; calib.restS = []; calStartN = 0; tell('calibration', 0);
+        tell('message', 'Accelerometer sign flipped (face-up check). Keep the phone still for 15 s more.'); return;
       }
       calib.restS.push([gn, m[3], m[4], m[5]]);
       if (calib.restS.length > REST_KEEP_S) calib.restS.shift();
@@ -1219,9 +1175,9 @@
         const med = k => { const a = calib.restS.map(r => r[k]).sort((p, q) => p - q); return a[Math.floor(a.length / 2)]; };
         calib.gain = G / med(0); calib.bias = [med(1), med(2), med(3)];
       }
-      if (calMode) ui.cal.textContent = 'Calibrating ' + Math.min(15, calib.restS.length - calStartN) + ' of 15 s';
-      if (calMode && calib.restS.length - calStartN >= 15) { calMode = false; ui.cal.textContent = 'Calibrated ✓'; status('Rest calibration done: gain ' + calib.gain.toFixed(4) + '.'); render(); }
-      if (calib.restS.length % 10 === 0) DB.set('calib', calib);
+      if (calMode) tell('calibration', Math.min(15, calib.restS.length - calStartN));
+      if (calMode && calib.restS.length - calStartN >= 15) { calMode = false; tell('calibration', null); tell('message', 'Rest calibration done: gain ' + calib.gain.toFixed(4) + '.'); tell('change'); }
+      if (calib.restS.length % 10 === 0) saved.set('calib', calib);
     }
   }
   // gyro axes: a world-fixed vector seen from the phone turns as dv/dt = -w x v, so the change of the smoothed gravity reading
@@ -1246,8 +1202,8 @@
           const best = corr.indexOf(Math.max(...corr));
           gyroCorr = corr[curK]; gyroBest = corr[best];
           if (best !== curK && corr[best] > 0.5 && corr[best] - corr[curK] > 0.3) {
-            calib.gmap = GCANDS[best].p.slice(); calib.gsign = GCANDS[best].sg; calib.restS = []; DB.set('calib', calib);
-            status('Gyro axes corrected (agreement ' + corr[curK].toFixed(2) + ' → ' + corr[best].toFixed(2) + '). Delete owner data and re-enrol: earlier pickups used the old axes.');
+            calib.gmap = GCANDS[best].p.slice(); calib.gsign = GCANDS[best].sg; calib.restS = []; saved.set('calib', calib);
+            tell('message', 'Gyro axes corrected (agreement ' + corr[curK].toFixed(2) + ' → ' + corr[best].toFixed(2) + '). Delete owner data and re-enrol: earlier pickups used the old axes.');
             ch.sdot.fill(0); ch.s2.fill(0); ch.s1 = 0; ch.n = 0;
           } else if (ch.n >= 6000) { ch.sdot.fill(0); ch.s2.fill(0); ch.s1 = 0; ch.n = 0; }
         }
@@ -1379,7 +1335,7 @@
     if (occ && session.state === 'out' && !occ.pickDone && dataS(occ.startI) > PICKUP_S) { occ.pickDone = true; session.why = 'your models were not sure who picked it up'; }
     if (occ && occ.shadow && !occ.shadowDone && dataS(occ.startI) > PICKUP_S) occ.shadowDone = true;
     if (session.state !== 'out' && dataS(session.lastForI) > CHECK_S) sessionEnd(ctx === 'walk_held' || ctx === 'walk_swing' ? 'walking cannot confirm you yet (it is learned but has no vote)' : 'no expert could confirm you for ' + CHECK_S + ' s');
-    if (tickN % (TICK * 4) === 0) render();
+    if (tickN % (TICK * 4) === 0) tell('change');
   }
   // ---------- session: one Strong unlock anchors it; from then on the models are the nerve centre ----------
   // Votes over the last ~20-30 s of holding or walking windows:
@@ -1449,7 +1405,6 @@
   }
   let policy = 'unlock';   // (the default since v46: motion alone has not been shown to keep another person out) after a put-down: 'models' decide who picked it up | 'unlock': Strong unlock at every pickup
   const anchored = () => !!model && session.anchorAt > 0 && nowMs() - session.anchorAt < ANCHOR_KEEP_S * 1000;
-  const anchorH2 = () => Math.max(1, Math.round((ANCHOR_KEEP_S * 1000 - (nowMs() - session.anchorAt)) / 3600e3));
   function sessSet(state, why) {
     if (session.state === state) return;
     session.state = state; if (why != null) session.why = why;
@@ -1459,11 +1414,11 @@
     ref = { snap: null, win: [], startI: sampleIdx, fitting: false }; if (occ) { occ.csHist = []; occ.csAt = []; occ.csum = 0; occ.cn = 0; occ.cont = null; }
   }
   async function buildRef(r) {
-    if (bg.length < 20) { status('The session reference needs background windows (Load background).'); return; }
+    if (bg.length < 20) { tell('message', 'The session reference needs background windows (Load background).'); return; }
     r.fitting = true; snapBusy++;
     try { const snap = await runJobLimit('snap', { pos: r.win, neg: sample(bg.map(x => x.f), M.MAX_NEG, rng(r.startI)) }, null, SNAP_LIMIT_S); if (ref === r) { r.snap = snap;
-        render(); } }
-    catch (err) { status('Session reference failed: ' + err.message); }
+        tell('change'); } }
+    catch (err) { tell('message', 'Session reference failed: ' + err.message); }
     finally { r.fitting = false; snapBusy--; }
   }
   function sessionStart() {   // a Strong unlock succeeded
@@ -1475,7 +1430,7 @@
     // Until v64 a pickup that had given reason to doubt taught nothing more, even after a second unlock: a new activity signs
     // the owner out, so the models could never learn one (6 Dec 2026: 0 typing windows learned after an unlock while typing).
     occ.noEnrol = false;
-    if (holder === 'owner') { newRef(); session.anchorAt = now; DB.set('anchorAt', now); session.by = 'Strong unlock'; session.lastFor = now; session.lastForI = sampleIdx; session.votes = {}; sessSet('in', ''); }
+    if (host.told.holder === 'owner') { newRef(); session.anchorAt = now; saved.set('anchorAt', now); session.by = 'Strong unlock'; session.lastFor = now; session.lastForI = sampleIdx; session.votes = {}; sessSet('in', ''); }
   }
   // how a pickup ended up, for the tables: signed in by the unlock or by the models, not recognised, or (shadow) what the models would have done
   const outcome = o => o.modelIn ? 'models: ' + o.modelIn + (o.strong ? '; then unlock' : '') : o.strong ? 'unlock' : o.judged ? (o.pickDone ? 'not recognised' : 'too short to judge')
@@ -1497,12 +1452,12 @@
     const drop = (list, kind) => {
       const mine = list.filter(r => r.occ === id); if (!mine.length) return list;
       const cut = mine[Math.max(0, mine.length - ENROL_BACK)].t; cuts[kind] = cut;
-      DB.deleteWins(r => r.kind === kind && r.occ === id && r.t >= cut);
+      saved.deleteWins(r => r.kind === kind && r.occ === id && r.t >= cut);
       return list.filter(r => !(r.occ === id && r.t >= cut));
     };
     const n0 = owner.length, g0 = ownerWalk.length, s0 = ownerSw.length, since = nowMs() - ENROL_BACK * HOP / FS * 1000;
     owner = drop(owner, 'owner'); ownerWalk = drop(ownerWalk, 'owner_walk');
-    ownerSw = ownerSw.filter(r => !(r.occ === id && r.t >= since)); if (ownerSw.length < s0) DB.deleteWins(r => r.kind === 'owner_swipe' && r.occ === id && r.t >= since);
+    ownerSw = ownerSw.filter(r => !(r.occ === id && r.t >= since)); if (ownerSw.length < s0) saved.deleteWins(r => r.kind === 'owner_swipe' && r.occ === id && r.t >= since);
     occ.enrolled -= n0 - owner.length; occ.gEnrolled -= g0 - ownerWalk.length; occ.swEnrolled -= s0 - ownerSw.length;
     for (const r of winLog) if (r.occ === id && r.enrolled && ((r.elig && cuts.owner != null && r.wall >= cuts.owner) || (r.walk && cuts.owner_walk != null && r.wall >= cuts.owner_walk))) r.enrolled = false;
   }
@@ -1511,7 +1466,7 @@
     // shadow: a pickup the models are not asked about (someone else selected, no Strong unlock in the last 12 h, or the
     // 'unlock every pickup' policy) is judged all the same, without acting on it: would they have signed this holder in?
     const shadow = occ.shadow && !occ.shadowDone && !occ.verified;
-    if (holder !== 'owner' && !shadow) return;
+    if (host.told.holder !== 'owner' && !shadow) return;
     const pending = shadow || (session.state === 'out' && !occ.pickDone);   // a pickup the models are still judging
     if (session.state === 'out' && !pending) return;
     const now = nowMs(), mean = a => a.reduce((x, y) => x + y, 0) / a.length, refOk = !!(ref && ref.snap);
@@ -1595,8 +1550,8 @@
     const fade = lastPutDown === null ? 0 : Math.max(0, 1 - (wall - lastPutDown) / (CHAIN_RESET_S * 1000));
     const carry = chain.done > 0 ? Math.min(CARRY_MAX, chain.done) * fade : chain.done;
     if (ref && wall - session.lastFor > REF_KEEP_S * 1000) ref = null;   // the reference is too old to speak for anyone
-    const judge = policy === 'models' && holder === 'owner' && anchored();   // the models judge this pickup
-    occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, shadow: !!model && !judge, shadowDone: false, shadowBy: '', shadowS: null, strong: false, start: wall, end: null, verified: false, holder, person: personCode(),
+    const judge = policy === 'models' && host.told.holder === 'owner' && anchored();   // the models judge this pickup
+    occ = { id: 'o' + wall, chain: chain.id, carry, startI: sampleIdx, pickDone: !judge, judged: judge, shadow: !!model && !judge, shadowDone: false, shadowBy: '', shadowS: null, strong: false, start: wall, end: null, verified: false, holder: host.told.holder, person: host.told.person,
       n: 0, elig: 0, sum: 0, hold: null, swn: 0, swsum: 0, swipe: null, swEnrolled: 0, swSeen: 0, gn: 0, gsum: 0, gait: null, gEnrolled: 0, gSeen: 0, csum: 0, cn: 0, cont: null, fused: null, enrolled: 0, enrAct: {}, noEnrol: false, lkHist: [], unlike: false, unlikeN: 0, recDoubt: null, over: false, nIn: 0, ceilN: 0, hz: [], held: 0, hsHist: [], gsHist: [], csHist: [], csAt: [], unlockAt: 0, changeAt: 0, modelIn: '' };
   }
   function endOccasion(wall) {
@@ -1612,26 +1567,23 @@
       const avg = a => a.reduce((x, y) => x + y, 0) / a.length, key = occ.holder === 'owner' ? 'owner' : occ.person;
       const z = occ.hz.length >= 2 ? avg(occ.hz) : null;
       if (occ.strong) track = { key: '', z: [], t: [] };
-      else if (z != null && z <= HOLD_CEIL_Z) { if (track.key !== key) track = { key, z: [], t: [] }; track.z.push(z); track.t.push(occ.start); if (track.z.length > TRACK_M) { track.z.shift(); track.t.shift(); } fire('exTrack', null); }
+      else if (z != null && z <= HOLD_CEIL_Z) { if (track.key !== key) track = { key, z: [], t: [] }; track.z.push(z); track.t.push(occ.start); if (track.z.length > TRACK_M) { track.z.shift(); track.t.shift(); } tell('evidence', 'exTrack', null); }
       const mine = !occ.strong && z != null && z <= HOLD_CEIL_Z && track.key === key;   // v50: a pickup above the ceiling does not join
       row.holdZ = z; row.ceilN = occ.ceilN; row.trackN = mine ? track.z.length : 0; row.trackZ = mine ? avg(track.z) : null;
     }
     history.unshift(row); if (history.length > 200) history.pop();
-    DB.set('history', history);
+    saved.set('history', history);
     const learned = occ.enrolled > 0 || occ.swEnrolled > 0 || occ.gEnrolled > 0 || (occ.holder === 'other' && (occ.elig > 0 || occ.swSeen > 0 || occ.gSeen > 0));   // new owner data, or someone else on this phone
     const ended = occ;
     occ = null;
-    if (test) testPickupEnded(ended);
-    if (CONTRIB && ended.elig >= 8) contrib.holds++;   // a hold of 20 s or more of still windows counts
-    renderTable();
+    tell('pickupEnd', ended);   // the page's guided test, the count of holds recorded for someone else, and the table of pickups
     if (learned) { likePrepare(); train(false); }   // v60: the likeliness expert takes in the new holds at once; until v59 only when a retrained model was adopted, so it went stale whenever one was refused or training had not run
   }
   function breakStream(why) {   // lost track of the phone: end the pickup and start the evidence afresh
     if (occ) endOccasion(nowMs());
     chain = null; lastPutDown = null; surfaceSince = null; flatSince = null; restG = null; offSince = null;
-    if (why) status('Evidence reset: ' + why + '.');
+    if (why) tell('message', 'Evidence reset: ' + why + '.');
   }
-  const personCode = () => CONTRIB ? (contribCode || 'GUEST') : holder === 'owner' ? (ui.ownerCode.value.trim() || 'me') : ('other:' + (ui.otherCode.value.trim() || 'p'));
 
   // (The pair expert of v47 to v54, 'is this window from the same person as one of the enrolled holds?', was taken out in v55.
   // It never had a vote. On the harness it roughly halved the strangers passing after three pickups, but on the tester's own
@@ -1680,14 +1632,14 @@
     const elig = cx.filter(c => ELIGIBLE.has(c)).length / cx.length >= ELIGIBLE_FRAC && !counts.surface && calib.restS.length >= REST_MIN_S;
     const f = FEAT.features(withNoise(w.ch, bgNoiseRef || NOISE_REF));   // holding features, noise matched to the holding background
     stepVotes = null;
-    const row = { i0: w.i0, t, wall: nowMs(), occ: occ ? occ.id : '', chain: occ ? occ.chain : '', ctx: major, elig, holder, person: personCode(),
-      verified: !!(occ && occ.verified), enrolled: false, hs: null, cs: null, scene: sceneNow, f };
+    const row = { i0: w.i0, t, wall: nowMs(), occ: occ ? occ.id : '', chain: occ ? occ.chain : '', ctx: major, elig, holder: host.told.holder, person: host.told.person,
+      verified: !!(occ && occ.verified), enrolled: false, hs: null, cs: null, scene: host.told.scene, f };
     if (occ && major !== 'surface') occ.held += HOP / FS;
     if (occ && elig) {
-      occ.person = personCode(); occ.holder = holder; occ.elig++;
-      const rec = { person: row.person, occ: occ.id, t: row.wall, f, ...(mark.act ? { act: mark.act } : {}) };   // v65: the use-test mark is kept as a label on the window (counted on the page; no model reads it)
-      if (holder === 'owner' && occ.verified && session.state === 'in' && !occ.noEnrol) { owner.push(rec); DB.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; if (mark.act) occ.enrAct[mark.act] = (occ.enrAct[mark.act] || 0) + 1; row.enrolled = true; trimOwner(); }
-      if (holder === 'other') { bg.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
+      occ.person = host.told.person; occ.holder = host.told.holder; occ.elig++;
+      const rec = { person: row.person, occ: occ.id, t: row.wall, f, ...(host.told.act ? { act: host.told.act } : {}) };   // v65: the use-test mark is kept as a label on the window (counted on the page; no model reads it)
+      if (host.told.holder === 'owner' && occ.verified && session.state === 'in' && !occ.noEnrol) { owner.push(rec); saved.addWins([{ kind: 'owner', ...rec }]); occ.enrolled++; if (host.told.act) occ.enrAct[host.told.act] = (occ.enrAct[host.told.act] || 0) + 1; row.enrolled = true; trimOwner(); }
+      if (host.told.holder === 'other') { bg.push({ ...rec, src: 'this phone' }); saved.addWins([{ kind: 'bg', src: 'this phone', ...rec }]); }
       if (model) { const fd = famDist(f, occ.id); if (fd) { row.fam = fd.d; row.famThr = fd.thr; } row.hs = score(model, f); const he = { t: row.wall, s: row.hs, over: false }; occ.hsHist.push(he); if (occ.hsHist.length > 60) occ.hsHist.shift(); occ.n++;
         const was = occ.over; occ.over = ceilOver(occ.hsHist);
         if (occ.over) {   // above the ceiling (v50): not the owner's evidence, and the pickup stops teaching
@@ -1700,11 +1652,11 @@
           row.lk = likeDist(like, f); row.lp = likePct(like, row.lk); occ.lkHist.push(row.lk); if (occ.lkHist.length > LIKE_K) occ.lkHist.shift();
           occ.unlike = occ.lkHist.length >= LIKE_MIN_K && likeMed(occ.lkHist) > like.lim; if (occ.unlike) { occ.unlikeN++; row.unlike = true; }
         } else occ.unlike = false;
-        occ.hold = occ.over || occ.unlike || occ.recDoubt || !occ.nIn ? null : llrB(model.calib, occ.sum / occ.nIn, occ.nIn); fire('exHold', occ.hold); }
-      if (holder === 'owner' && session.state === 'in' && ref && !ref.snap && !ref.fitting && ref.win.length < SNAP_WIN) { ref.win.push(f); if (ref.win.length === SNAP_WIN) buildRef(ref); }
+        occ.hold = occ.over || occ.unlike || occ.recDoubt || !occ.nIn ? null : llrB(model.calib, occ.sum / occ.nIn, occ.nIn); tell('evidence', 'exHold', occ.hold); }
+      if (host.told.holder === 'owner' && session.state === 'in' && ref && !ref.snap && !ref.fitting && ref.win.length < SNAP_WIN) { ref.win.push(f); if (ref.win.length === SNAP_WIN) buildRef(ref); }
       else if (ref && ref.snap) { row.cs = score(ref.snap, f);
           // someone else is scored against the reference too: it is what a stranger picking the phone up would meet
- occ.csHist.push(row.cs); occ.csAt.push(row.wall); if (occ.csHist.length > 60) { occ.csHist.shift(); occ.csAt.shift(); } occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; fire('exCont', occ.cont); }
+ occ.csHist.push(row.cs); occ.csAt.push(row.wall); if (occ.csHist.length > 60) { occ.csHist.shift(); occ.csAt.shift(); } occ.csum += row.cs; occ.cn++; occ.cont = model && model.ccalib ? llrB(model.ccalib, occ.csum / occ.cn, occ.cn) : null; tell('evidence', 'exCont', occ.cont); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
       sessionStep('hold');
     }
@@ -1715,15 +1667,15 @@
     row.walk = walkElig;
     if (occ && walkCtx && !walkElig) sessionStep('walk');   // turning: nothing to score, but still walking after an unlock
     if (occ && walkElig) {
-      occ.person = personCode(); occ.holder = holder; occ.gSeen++;
+      occ.person = host.told.person; occ.holder = host.told.holder; occ.gSeen++;
       const f = WALK.features(withNoise(w.ch, NOISE_REF));   // noise matched to the H-MOG walking background
       const rec = { person: row.person, occ: occ.id, t: row.wall, f };
-      if (holder === 'owner' && occ.verified && !occ.noEnrol) {
-        ownerWalk.push(rec); DB.addWins([{ kind: 'owner_walk', ...rec }]); occ.gEnrolled++; row.enrolled = true;
-        if (ownerWalk.length > MAX_ENROL) { const cut = ownerWalk[ownerWalk.length - MAX_ENROL].t; ownerWalk = ownerWalk.slice(-MAX_ENROL); DB.deleteWins(r => r.kind === 'owner_walk' && r.t < cut); }
+      if (host.told.holder === 'owner' && occ.verified && !occ.noEnrol) {
+        ownerWalk.push(rec); saved.addWins([{ kind: 'owner_walk', ...rec }]); occ.gEnrolled++; row.enrolled = true;
+        if (ownerWalk.length > MAX_ENROL) { const cut = ownerWalk[ownerWalk.length - MAX_ENROL].t; ownerWalk = ownerWalk.slice(-MAX_ENROL); saved.deleteWins(r => r.kind === 'owner_walk' && r.t < cut); }
       }
-      if (holder === 'other') { bgWalk.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_walk', src: 'this phone', ...rec }]); }
-      if (gaitModel) { const g = score(gaitModel, f); row.gs = g; occ.gsHist.push({ t: row.wall, s: g }); if (occ.gsHist.length > 60) occ.gsHist.shift(); occ.gsum += g; occ.gn++; occ.gait = gaitModel.calib ? llrB(gaitModel.calib, occ.gsum / occ.gn, occ.gn) : null; fire('exWalk', occ.gait); }
+      if (host.told.holder === 'other') { bgWalk.push({ ...rec, src: 'this phone' }); saved.addWins([{ kind: 'bg_walk', src: 'this phone', ...rec }]); }
+      if (gaitModel) { const g = score(gaitModel, f); row.gs = g; occ.gsHist.push({ t: row.wall, s: g }); if (occ.gsHist.length > 60) occ.gsHist.shift(); occ.gsum += g; occ.gn++; occ.gait = gaitModel.calib ? llrB(gaitModel.calib, occ.gsum / occ.gn, occ.gn) : null; tell('evidence', 'exWalk', occ.gait); }
       occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
       sessionStep('walk');
     }
@@ -1731,8 +1683,8 @@
     row.sess = occ ? session.state : '';   // v64: the session state once this window was judged
     row.why = occ && session.state !== 'in' ? session.why || '' : ''; row.vh = stepVotes ? stepVotes.hold : ''; row.vc = stepVotes ? stepVotes.cont : '';   // v65: why it is not 'in', and what holding and continuity voted
     winLog.push(row); if (winLog.length > 2000) winLog.shift();
-    ui.winCsv.disabled = false; ui.smpCsv.disabled = false;
-    render();
+    tell('window', row);
+    tell('change');
   }
   const cap = v => Math.max(-LLR_CAP, Math.min(LLR_CAP, v));
   // evidence from k windows may not exceed 1.5 sqrt(k): ~1.5 from one window, the full 6 only after ~16 windows (~40 s).
@@ -1779,7 +1731,7 @@
   // in all four runs (two stretches, one car journey); harness, 92 owners, about 29% of an owner's later-session pickups
   // doubted, and at an equal owner pass rate 7.7 points fewer strangers [3.8, 11.1] than a stricter holding bar.
   const LIKE_K = 9, LIKE_MIN_K = 6;
-  let like = null, likeOn = !HARNESS || /[?&]likely\b/.test(location.search);
+  let like = null, likeOn = !host.harness || /[?&]likely\b/.test(host.search);
   // v61: the pickup record gets a vote (experimental; a switch in Setup; off in the harness unless ?record). One pickup is one
   // look at the holder; separate pickups are fresh looks. Since the last Strong unlock the record keeps the last TRACK_M
   // pickups' figures by the same holder; once this pickup has its TRACK_WIN windows, the mean of it and the one or two before
@@ -1789,7 +1741,7 @@
   // the holding model): one pickup, equal error 31.4%; the mean of three, 24.4% (-7.1 points [-10.1, -3.2]; 26 fresh owners
   // -6.8 [-13.1, +1.2]). The owner's pickups there were on different days, harder than a run after one unlock.
   const REC_Q = 0.1, REC_MIN = 8;
-  let recOn = !HARNESS || /[?&]record\b/.test(location.search);
+  let recOn = !host.harness || /[?&]record\b/.test(host.search);
   function recordDoubt() {
     if (!recOn || !holdNorm || !holdNorm.bar || !occ || occ.strong || occ.verified || occ.over) return false;
     const key = occ.holder === 'owner' ? 'owner' : occ.person; if (track.key !== key) return false;
@@ -1856,7 +1808,7 @@
   function trimOwner() {
     if (owner.length <= MAX_ENROL) return;
     const cut = owner[owner.length - MAX_ENROL].t;
-    owner = owner.slice(-MAX_ENROL); DB.deleteWins(r => r.kind === 'owner' && r.t < cut);
+    owner = owner.slice(-MAX_ENROL); saved.deleteWins(r => r.kind === 'owner' && r.t < cut);
   }
   let snapBusy = 0;   // reference models being fitted (the harness waits for them: it runs faster than real time)
 
@@ -1916,13 +1868,13 @@
   function startSwipeWorker() {
     if (swWorker || !swipeModels) return;
     try {
-      const part = (a, b) => PAGE_SRC.slice(PAGE_SRC.indexOf(a), PAGE_SRC.indexOf(b));
+      const part = (a, b) => host.source.slice(host.source.indexOf(a), host.source.indexOf(b));
       const src = part('// ===== FEATURES-BEGIN', '// ===== FEATURES-END') + '\n' + part('// ===== SWIPE-BEGIN', '// ===== SWIPE-END') + '\n(' + swipeWorkerMain.toString() + ')();';
-      swWorker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
-      swWorker.onmessage = e => { if (e.data.type === 'swipe') onSwipe(e.data.o, e.data.f, e.data); else if (e.data.type === 'error') { swWorkerOk = false; status('Swipe models: ' + e.data.error); } };
-      swWorker.onerror = e => { swWorkerOk = false; status('Swipe detector stopped: ' + (e.message || 'error')); };
+      swWorker = host.spawn(src);
+      swWorker.onmessage = e => { if (e.data.type === 'swipe') onSwipe(e.data.o, e.data.f, e.data); else if (e.data.type === 'error') { swWorkerOk = false; tell('message', 'Swipe models: ' + e.data.error); } };
+      swWorker.onerror = e => { swWorkerOk = false; tell('message', 'Swipe detector stopped: ' + (e.message || 'error')); };
       swWorker.postMessage({ type: 'load', models: swipeModels, verifier: swipeVerifier });
-    } catch (err) { swWorkerOk = false; status('Swipe detector could not start: ' + err.message); }
+    } catch (err) { swWorkerOk = false; tell('message', 'Swipe detector could not start: ' + err.message); }
   }
   // send the 100 Hz samples in ~100 ms chunks; detection only while the phone is in hand and not walking
   function swipeFlush(gap) {
@@ -1936,26 +1888,26 @@
   const swipeLog = [];   // every detection, for the CSV: is the detector firing on plain holding?
   function onSwipe(o, f, d) {
     if (!occ) return;
-    const logRow = { wall: nowMs(), o, occ: occ.id, ctx, reading: rd.open ? 1 : 0, pmax: d.pmax, dur: d.dur, holder, score: null, llr: null, vscore: d.vscore };
+    const logRow = { wall: nowMs(), o, occ: occ.id, ctx, reading: host.told.reading, pmax: d.pmax, dur: d.dur, holder: host.told.holder, score: null, llr: null, vscore: d.vscore };
     swipeLog.push(logRow); if (swipeLog.length > 20000) swipeLog.splice(0, 10000);
-    ui.swCsv.disabled = false;
+    tell('swipe', logRow);
     if (d.vscore != null && swipeVerifier && d.vscore < swipeVerifier.threshold) { logRow.rejected = 1; return; }   // handling, not a swipe
-    fire('exSwipe', null);
+    tell('evidence', 'exSwipe', null);
     occ.swSeen++;
-    const rec = { person: personCode(), occ: occ.id, t: nowMs(), f };
-    if (holder === 'owner' && occ.verified && !occ.noEnrol) {
-      ownerSw.push(rec); DB.addWins([{ kind: 'owner_swipe', ...rec }]); occ.swEnrolled++;
-      if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); DB.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
+    const rec = { person: host.told.person, occ: occ.id, t: nowMs(), f };
+    if (host.told.holder === 'owner' && occ.verified && !occ.noEnrol) {
+      ownerSw.push(rec); saved.addWins([{ kind: 'owner_swipe', ...rec }]); occ.swEnrolled++;
+      if (ownerSw.length > MAX_SWIPES) { const cut = ownerSw[ownerSw.length - MAX_SWIPES].t; ownerSw = ownerSw.slice(-MAX_SWIPES); saved.deleteWins(r => r.kind === 'owner_swipe' && r.t < cut); }
     }
-    if (holder === 'other') { bgSw.push({ ...rec, src: 'this phone' }); DB.addWins([{ kind: 'bg_swipe', src: 'this phone', ...rec }]); }
+    if (host.told.holder === 'other') { bgSw.push({ ...rec, src: 'this phone' }); saved.addWins([{ kind: 'bg_swipe', src: 'this phone', ...rec }]); }
     if (swModel) {   // which feature drives the score: its index, its term w*z, its value and the model's mean and spread for it
       let top = 0, tc = 0, fmax = 0;
       for (let j = 0; j < f.length; j++) { const c = swModel.w[j] * (f[j] - swModel.mu[j]) / swModel.sd[j]; if (Math.abs(c) > Math.abs(tc)) { tc = c; top = j; } fmax = Math.max(fmax, Math.abs(f[j])); }
       Object.assign(logRow, { top, tc, ftop: f[top], mutop: swModel.mu[top], sdtop: swModel.sd[top], wtop: swModel.w[top], fmax, b: swModel.b });
     }
-    if (swModel) { logRow.score = score(swModel, f); occ.swsum += logRow.score; occ.swn++; occ.swipe = swModel.calib ? llrB(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; logRow.llr = occ.swipe; fire('exSwipe', occ.swipe); }
+    if (swModel) { logRow.score = score(swModel, f); occ.swsum += logRow.score; occ.swn++; occ.swipe = swModel.calib ? llrB(swModel.calib, occ.swsum / occ.swn, occ.swn) : null; logRow.llr = occ.swipe; tell('evidence', 'exSwipe', occ.swipe); }
     occ.fused = fuse(occ.hold, occ.cont, occ.swipe, occ.gait);
-    render();
+    tell('change');
   }
 
   // ---------- training (runs in the worker) ----------
@@ -1978,49 +1930,360 @@
   let retrainPending = false, trainHidden = false, trainRetried = false;   // v60: training waits while the page is hidden; a job with no answer is retried once
   async function train(manual = true) {
     const rd = readyToTrain();
-    if (!rd.ok && !swipeReady() && !gaitReady()) { if (manual) status('Not ready to train: needs ' + rd.why.join(', ') + '.'); return; }
-    if (document.hidden && !manual && !HARNESS) { trainHidden = true; return; }   // v60: hiding the page ends the pickup, which used to start training just as Safari suspended the page; it now starts on return
+    if (!rd.ok && !swipeReady() && !gaitReady()) { if (manual) tell('message', 'Not ready to train: needs ' + rd.why.join(', ') + '.'); return; }
+    if (host.told.away && !manual && !host.harness) { trainHidden = true; return; }   // v60: hiding the page ends the pickup, which used to start training just as Safari suspended the page; it now starts on return
     if (training) { retrainPending = true; return; }   // new data arrived mid-training: train again when this one ends
-    training = true; render();
+    training = true; tell('change');
     try {
       if (swipeReady()) {
-        const so = await runJobLimit('train', { owner: ownerSw, bg: bgSw, prev: swModel, opts: SWIPE_TRAIN }, p => status('Training swipes in the background: ' + p + '.'));
-        swModel = so; await DB.set('swModel', swModel);
+        const so = await runJobLimit('train', { owner: ownerSw, bg: bgSw, prev: swModel, opts: SWIPE_TRAIN }, p => tell('message', 'Training swipes in the background: ' + p + '.'));
+        swModel = so; await saved.set('swModel', swModel);
       }
       if (gaitReady()) {
-        const go = await runJobLimit('train', { owner: ownerWalk, bg: bgWalk, prev: gaitModel, opts: { cont: false } }, p => status('Training walking in the background: ' + p + '.'));
-        gaitModel = go; await DB.set('gaitModel', gaitModel);
+        const go = await runJobLimit('train', { owner: ownerWalk, bg: bgWalk, prev: gaitModel, opts: { cont: false } }, p => tell('message', 'Training walking in the background: ' + p + '.'));
+        gaitModel = go; await saved.set('gaitModel', gaitModel);
       }
       if (!rd.ok) throw new Error('holding model not ready: needs ' + rd.why.join(', '));
       const tOwner = ownerT();
-      const out = await runJobLimit('train', { owner: tOwner, bg, prev: model }, p => status('Training in the background: ' + p + '.'));
+      const out = await runJobLimit('train', { owner: tOwner, bg, prev: model }, p => tell('message', 'Training in the background: ' + p + '.'));
       const worse = manual ? '' : refuseModel(model, out);
       if (worse) {   // v54: the model in use stays
-        refused = { at: nowMs(), why: worse, eer4: out.eer4, was: model.eer4 }; refusedN++; await DB.set('refused', refused);
+        refused = { at: nowMs(), why: worse, eer4: out.eer4, was: model.eer4 }; refusedN++; await saved.set('refused', refused);
         const days = [...new Set(tOwner.map(r => dayIdx(r.t)))].sort((a, b) => b - a);
-        if (!gateRetry && days.length >= 3) { gateRetry = true; quarDays.push(days[0]); await DB.set('quarDays', quarDays); retrainPending = true; quarShow(); }   // once per chain: set the newest day aside and train without it
+        if (!gateRetry && days.length >= 3) { gateRetry = true; quarDays.push(days[0]); await saved.set('quarDays', quarDays); retrainPending = true; tell('quarantine'); }   // once per chain: set the newest day aside and train without it
         else gateRetry = false;
         throw new Error('the retrained model was not adopted: ' + worse + ' Your model stays as it was' + (retrainPending ? '; the newest day\'s learning is set aside and training runs again without it' : '') + '. Setup: Train now adopts a new model whatever the check says');
       }
-      model = out; model.at = nowMs(); trainRetried = false; refused = null; gateRetry = false; DB.set('refused', null);
-      await DB.set('model', model);
+      model = out; model.at = nowMs(); trainRetried = false; refused = null; gateRetry = false; saved.set('refused', null);
+      await saved.set('model', model);
       holdPrepare(); likePrepare();
-      status('Trained on ' + model.nWin + ' windows from ' + model.nOcc + ' pickups against ' + model.nBg + ' other people in ' +
+      tell('message', 'Trained on ' + model.nWin + ' windows from ' + model.nOcc + ' pickups against ' + model.nBg + ' other people in ' +
         (model.trainMs / 1000).toFixed(1) + ' s (' + model.fits + ' fits, ' + model.itersPerFit.toFixed(1) + ' Newton steps each' + (model.warm ? ', warm start' : '') + ').' +
         (model.eer4 != null ? ' Estimated error at 20 s held, against the background people: ' + (100 * model.eer4).toFixed(1) + '% (equal error).' : '') + (model.calib ? '' : ' Calibration failed: too few pickups.') +
         (swModel ? ' Swipes: ' + swModel.nWin + ' from ' + swModel.nOcc + ' pickups' + (swModel.calib ? '' : ', calibration not yet') + '.' : '') +
         (gaitModel ? ' Walking: ' + gaitModel.nWin + ' windows from ' + gaitModel.nOcc + ' pickups' + (gaitModel.eer4 != null ? ', est. error ' + (100 * gaitModel.eer4).toFixed(1) + '% at 20 s' : '') + '.' : ''));
     } catch (err) {
-      status('Training: ' + err.message + (swModel || gaitModel ? ' (swipe or walking model updated).' : '.'));
+      tell('message', 'Training: ' + err.message + (swModel || gaitModel ? ' (swipe or walking model updated).' : '.'));
       if (/^no answer in/.test(err.message) && !trainRetried) { trainRetried = true; retrainPending = true; }   // v60: once more with a fresh worker
     }
-    training = false; render();
+    training = false; tell('change');
     if (retrainPending) { retrainPending = false; train(false); }
   }
 
+  // ---------- v68: what a host may ask of the mixture, beyond feeding it motion and reporting an unlock ----------
+  // Until v67 the page did each of these itself, by writing the mixture's variables. The statements are the same, in the same order.
+  function begin() {   // the motion stream starts: its rate is measured first, and nothing is carried over from an earlier stream
+    measuring = true; intervals = []; lastEvT = null; gotEvents = false; prev = null; segBuf = null; restBlock = [];
+    ctxReset(); occ = null; chain = null; lastPutDown = null; surfaceSince = null; flatSince = null; restG = null; offSince = null;
+  }
+  function end() { breakStream(); measuring = false; saved.set('calib', calib); }   // the stream stops
+  function pause(why) { breakStream(why); prev = null; }   // the host can no longer see the motion (the page was hidden)
+  function resume() { if (trainHidden) { trainHidden = false; train(false); } }   // v60: the training put off while hidden
+  function calibrate() { calMode = true; calStartN = calib.restS.length; }   // a flat rest is about to be given
+  function motionAt(wall, e) { hClock = wall; onMotion(e); }   // the harness: its own clock with each sample
+  function setNoise(sd6) { hNoise = sd6; noiseAdd = null; }   // the harness states the noise floor of its held motion
+  function prune() {   // a model needs its confirmed pickups (this sat in the page's drawing code, and is still called from there at the same moments)
+    if (model && groupOcc(owner).length < MIN_OCC) { model = null; saved.set('model', null); }
+    if (swModel && groupOcc(ownerSw).length < MIN_OCC) { swModel = null; saved.set('swModel', null); }
+    if (gaitModel && groupOcc(ownerWalk).length < MIN_OCC) { gaitModel = null; saved.set('gaitModel', null); }
+  }
+  async function useSetAside() { quarDays = []; await saved.set('quarDays', quarDays); tell('quarantine'); train(true); }   // train on the set-aside days as well
+  async function forgetOwner() {   // the owner's windows, models and pickup history
+    await saved.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe' || r.kind === 'owner_walk'); owner = []; ownerSw = []; ownerWalk = []; swModel = null; gaitModel = null; await saved.set('swModel', null); await saved.set('gaitModel', null); model = null; history = []; await saved.set('model', null); await saved.set('history', []);
+  }
+  async function forgetBackground() { await saved.deleteWins(r => r.kind === 'bg' || r.kind === 'bg_swipe' || r.kind === 'bg_walk'); bg = []; bgSw = []; bgWalk = []; }
+  async function forgetPerson(pick) {   // one person recorded on this phone
+    const hit = r => r.src === 'this phone' && r.person === pick;
+    bg = bg.filter(r => !hit(r)); bgSw = bgSw.filter(r => !hit(r)); bgWalk = bgWalk.filter(r => !hit(r));
+    await saved.deleteWins(r => (r.kind === 'bg' || r.kind === 'bg_swipe' || r.kind === 'bg_walk') && r.src === 'this phone' && r.person === pick);
+    likePrepare();
+  }
+  // one loaded file, as text: a background (holding, swipes or walking), the swipe models or verifier, or a windows CSV saved
+  // by this page on any phone. me: the owner's own code, whose windows in a CSV are left out. Returns how many windows
+  // or swipes were added (v68: the page reads the file; until now it also did the rest).
+  async function importText(name, text, me) {
+    let note = '';
+    const rows = [];
+    if (name.endsWith('.json')) {
+      const j = JSON.parse(text);
+      if (j.format === 'tremor-identity-swipe-verifier') {
+        swipeVerifier = j; await saved.set('swipeVerifier', j); if (swWorker) swWorker.postMessage({ type: 'verifier', verifier: j });
+        tell('message', 'Swipe verifier loaded (' + j.trees.length + ' trees): detections are checked as swipe or handling.'); tell('change'); return { added: 0, note: '' };
+      }
+      if (j.format === 'tremor-identity-pairmodel') { tell('message', name + ': the pair model was taken out in v55; nothing to load.'); return { added: 0, note: '' }; }
+      if (j.format === 'tremor-identity-swipe-models') {
+        swipeModels = j; await saved.set('swipeModels', j); startSwipeWorker(); tell('message', 'Swipe models loaded.'); tell('change'); return { added: 0, note: '' };
+      }
+      const kind = { 'tremor-identity-swipe-background': 'bg_swipe', 'tremor-identity-background': 'bg', 'tremor-identity-walk-background': 'bg_walk' }[j.format] || null;
+      const nf = kind === 'bg_swipe' ? N_SWIPE : kind === 'bg_walk' ? WALK.N : FEAT.N;
+      if (kind === 'bg_walk' && j.n_features !== nf) { tell('message', name + ': this walking background is for an older version of the page. Load identity_walk_background_hmog_v2.json.'); return { added: 0, note: '' }; }
+      if (!kind || j.n_features !== nf) { tell('message', name + ': not a background or swipe-model file for this page.'); return { added: 0, note: '' }; }
+      if (kind === 'bg_walk') {   // one walking background at a time
+        await saved.deleteWins(r => r.kind === 'bg_walk' && r.src !== 'this phone'); bgWalk = bgWalk.filter(r => r.src === 'this phone');
+        gaitModel = null; await saved.set('gaitModel', null);
+      }
+      const all = new Float32Array(unb64(j.f).buffer);
+      if (kind === 'bg') {   // holding backgrounds are not mixed: one from another source replaces the loaded one
+        const src = j.source || name, ref = Array.isArray(j.noise_ref) && j.noise_ref.length === 6 ? j.noise_ref.map(Number) : null;
+        const newRef = JSON.stringify(ref) !== JSON.stringify(bgNoiseRef);
+        if (newRef || bg.some(r => r.src !== 'this phone' && r.src !== src)) {
+          await saved.deleteWins(r => r.kind === 'bg' && (newRef || r.src !== 'this phone')); bg = newRef ? [] : bg.filter(r => r.src === 'this phone');
+          model = null; await saved.set('model', null);
+          if (newRef) {   // windows made with the other noise level no longer fit: the holding enrolment starts again
+            const had = owner.length; await saved.deleteWins(r => r.kind === 'owner'); owner = [];
+            bgNoiseRef = ref; await saved.set('bgNoiseRef', ref);
+            if (had) note = ' This background has its own noise level, so the holding enrolment was reset: do 3 pickups with Strong unlock again.';
+          }
+        }
+      }
+      for (let i = 0; i < j.person.length; i++) rows.push({ kind, src: j.source || name, person: String(j.person[i]), occ: String(j.occ[i]), t: 0, f: all.slice(i * nf, (i + 1) * nf) });
+    } else {   // a windows CSV saved by this page on any phone: held windows of anyone but this phone's owner
+      const lines = text.trim().split(/\r?\n/), head = lines[0].split(','), col = n => head.indexOf(n), f0 = col('f0');
+      if (f0 < 0) { tell('message', name + ': no feature columns.'); return { added: 0, note: '' }; }
+      for (const ln of lines.slice(1)) {
+        const v = ln.split(',');
+        if (v[col('eligible')] !== '1' || v[col('person')] === me) continue;
+        rows.push({ kind: 'bg', src: name, person: v[col('person')] + '@' + name, occ: v[col('occasion')] + '@' + name, t: 0, f: Float32Array.from(v.slice(f0, f0 + FEAT.N), Number) });
+      }
+    }
+    await saved.addWins(rows); for (const r of rows) ({ bg, bg_swipe: bgSw, bg_walk: bgWalk })[r.kind].push(r);
+    return { added: rows.length, note };
+  }
+  // everything the mixture kept, read back from the store (v68: until now part of the page's own start-up)
+  async function restore() {
+    const [c, m, h, wins, sm, swm, gm, sv, bnr, pol] = await Promise.all([saved.get('calib'), saved.get('model'), saved.get('history'), saved.allWins(), saved.get('swipeModels'), saved.get('swModel'), saved.get('gaitModel'), saved.get('swipeVerifier'), saved.get('bgNoiseRef'), saved.get('policy')]);
+    policy = pol === 'models' ? 'models' : 'unlock';
+    if (await saved.get('noHand') === false) noHandOn = false;
+    if (await saved.get('likeOn') === false) likeOn = false;
+    if (await saved.get('recOn') === false) recOn = false;
+    // v60: the last Strong unlock is remembered across a reload for the rest of its ANCHOR_KEEP_S. Until v59 it lived in the
+    // page only, so after every reload the models were not asked about any pickup until the next unlock, and the page sat
+    // at Locked beside 'looks like you' (seen on the phone, 2 Dec 2026). Not in the harness, whose clock is its own.
+    if (!host.harness) { const a = await saved.get('anchorAt'); if (a && nowMs() - a >= 0 && nowMs() - a < ANCHOR_KEEP_S * 1000) session.anchorAt = a; }
+    refused = await saved.get('refused') || null; quarDays = await saved.get('quarDays') || []; tell('quarantine');
+    bgNoiseRef = bnr || null; swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
+    if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; saved.set('calib', calib); } }
+    model = m || null; history = h || [];
+    for (const w of wins || []) ({ owner, bg, owner_swipe: ownerSw, bg_swipe: bgSw, owner_walk: ownerWalk, bg_walk: bgWalk })[w.kind || 'bg'].push(w);
+    ownerSw.sort((a, b) => a.t - b.t); ownerWalk.sort((a, b) => a.t - b.t);
+    owner.sort((a, b) => a.t - b.t);
+    // v24 noise matching: holding and walking windows made before it (yours, and others' recorded on this phone) no longer
+    // fit, so they and the models trained on them go; swipes are not noise-matched and stay
+    if ((await saved.get('featV')) !== FEAT_V) {
+      const had = owner.length + ownerWalk.length;
+      const old = r => r.kind === 'owner' || r.kind === 'owner_walk' || ((r.kind === 'bg' || r.kind === 'bg_walk') && r.src === 'this phone');
+      await saved.deleteWins(old);
+      owner = []; ownerWalk = []; bg = bg.filter(r => r.src !== 'this phone'); bgWalk = bgWalk.filter(r => r.src !== 'this phone');
+      model = null; gaitModel = null; await saved.set('model', null); await saved.set('gaitModel', null); await saved.set('featV', FEAT_V);
+      if (had) tell('message', 'v24 matches this phone\'s sensor noise to the background, so the holding and walking enrolment was reset: do 3 pickups with Strong unlock again. Swipes are kept.');
+    }
+    if ((await saved.get('walkFeat')) !== 'walk1') {   // v44: walking has its own features; windows and models made with the holding features go
+      const had = ownerWalk.length + bgWalk.length;
+      await saved.deleteWins(r => r.kind === 'owner_walk' || r.kind === 'bg_walk'); ownerWalk = []; bgWalk = [];
+      gaitModel = null; await saved.set('gaitModel', null); await saved.set('walkFeat', 'walk1');
+      if (had) tell('message', 'Walking now uses its own features: load identity_walk_background_hmog_v2.json (Setup) and walk straight after a Strong unlock to teach it again.');
+    }
+    // models trained before v23 could carry a runaway bias (the swipe model's was -1.4e10): drop them and retrain
+    const broken = x => x && !(Number.isFinite(x.b) && Math.abs(x.b) < 1000 && Array.from(x.w || []).every(v => Number.isFinite(v) && Math.abs(v) < 1000));
+    const dropped = [];
+    if (broken(model)) { model = null; saved.set('model', null); dropped.push('holding'); }
+    if (broken(swModel)) { swModel = null; saved.set('swModel', null); dropped.push('swipes'); }
+    if (broken(gaitModel)) { gaitModel = null; saved.set('gaitModel', null); dropped.push('walking'); }
+    if (dropped.length) { tell('message', 'Broken ' + dropped.join(', ') + ' model dropped; retraining from your saved data.'); setTimeout(() => train(false), 500); }
+    holdPrepare(); likePrepare();
+  }
+  const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
+  // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
+  const REC100_MAX = 180000, rec100 = [];
+  // v51: take back what was learned lately (a pickup that should not have taught: a phone propped up after an unlock, a car)
+  async function forgetSince(cut) {
+    const n0 = owner.length, w0 = ownerWalk.length;
+    owner = owner.filter(r => r.t < cut); ownerWalk = ownerWalk.filter(r => r.t < cut);
+    await saved.deleteWins(r => (r.kind === 'owner' || r.kind === 'owner_walk') && r.t >= cut);
+    const gone = n0 - owner.length, goneW = w0 - ownerWalk.length;
+    quarDays = quarDays.filter(d => owner.some(r => dayIdx(r.t) === d)); saved.set('quarDays', quarDays); tell('quarantine');
+    if (gone || goneW) { holdPrepare(); likePrepare(); tell('change'); train(false); }
+    return { holding: gone, walking: goneW, left: owner.length };
+  }
+
+  // ---------- what a host gets ----------
+  return {
+    // operations
+    onMotion, sessionStart, begin, end, pause, resume,
+    calibrate, train, restore, importText, forgetSince, forgetOwner,
+    forgetBackground, forgetPerson, useSetAside, breakStream, likePrepare, prune,
+    motionAt, setNoise,
+    // settings
+    get policy() { return policy; }, set policy(v) { policy = v; },
+    get likeOn() { return likeOn; }, set likeOn(v) { likeOn = v; },
+    get recOn() { return recOn; }, set recOn(v) { recOn = v; },
+    get noHandOn() { return noHandOn; }, set noHandOn(v) { noHandOn = v; },
+    // the mixture's insides, read only, for a page that displays them (a host that only uses the mixture needs none of these)
+    see: {
+      get ANCHOR_KEEP_S() { return ANCHOR_KEEP_S; },
+      get CHECK_S() { return CHECK_S; },
+      get DECIDE() { return DECIDE; },
+      get DEFAULT_RHO() { return DEFAULT_RHO; },
+      get ELIGIBLE() { return ELIGIBLE; },
+      get FEAT() { return FEAT; },
+      get FS() { return FS; },
+      get HOLD_CEIL_Z() { return HOLD_CEIL_Z; },
+      get HOLD_MIN_K() { return HOLD_MIN_K; },
+      get HOP() { return HOP; },
+      get IMPOSTOR_DAYS() { return IMPOSTOR_DAYS; },
+      get LIKE_MIN_K() { return LIKE_MIN_K; },
+      get MIN_OCC() { return MIN_OCC; },
+      get MIN_SWIPES() { return MIN_SWIPES; },
+      get MIN_WIN() { return MIN_WIN; },
+      get NOISE_REF() { return NOISE_REF; },
+      get PICKUP_S() { return PICKUP_S; },
+      get REST_MIN_S() { return REST_MIN_S; },
+      get SIT_WIN() { return SIT_WIN; },
+      get SNAP_WIN() { return SNAP_WIN; },
+      get SWIPE_VOTES() { return SWIPE_VOTES; },
+      get TRACK_M() { return TRACK_M; },
+      get TRACK_WIN() { return TRACK_WIN; },
+      get WALK() { return WALK; },
+      get WALK_VOTES() { return WALK_VOTES; },
+      get anchored() { return anchored; },
+      get bg() { return bg; },
+      get bgNoiseRef() { return bgNoiseRef; },
+      get bgSw() { return bgSw; },
+      get bgWalk() { return bgWalk; },
+      get calib() { return calib; },
+      get chain() { return chain; },
+      get ctx() { return ctx; },
+      get dataS() { return dataS; },
+      get ema() { return ema; },
+      get gaitModel() { return gaitModel; },
+      get gotEvents() { return gotEvents; },
+      get groupOcc() { return groupOcc; },
+      get gyroBest() { return gyroBest; },
+      get gyroCorr() { return gyroCorr; },
+      get history() { return history; },
+      get holdNorm() { return holdNorm; },
+      get like() { return like; },
+      get likeMed() { return likeMed; },
+      get likePct() { return likePct; },
+      get maturity() { return maturity; },
+      get maturityText() { return maturityText; },
+      get measuring() { return measuring; },
+      get model() { return model; },
+      get modelText() { return modelText; },
+      get nhEma() { return nhEma; },
+      get noHand() { return noHand; },
+      get noiseFor() { return noiseFor; },
+      get noiseLevels() { return noiseLevels; },
+      get nowMs() { return nowMs; },
+      get occ() { return occ; },
+      get outcome() { return outcome; },
+      get owner() { return owner; },
+      get ownerSw() { return ownerSw; },
+      get ownerWalk() { return ownerWalk; },
+      get quarDays() { return quarDays; },
+      get rateHz() { return rateHz; },
+      get readyToTrain() { return readyToTrain; },
+      get rec100() { return rec100; },
+      get recReady() { return recReady; },
+      get ref() { return ref; },
+      get refused() { return refused; },
+      get refusedN() { return refusedN; },
+      get samples() { return samples; },
+      get sessLog() { return sessLog; },
+      get session() { return session; },
+      get snapBusy() { return snapBusy; },
+      get speedTier() { return speedTier; },
+      get swModel() { return swModel; },
+      get swWorkerOk() { return swWorkerOk; },
+      get swipeLog() { return swipeLog; },
+      get swipeModels() { return swipeModels; },
+      get swipeVerifier() { return swipeVerifier; },
+      get track() { return track; },
+      get training() { return training; },
+      get unb64() { return unb64; },
+      get winLog() { return winLog; }
+    },
+  };
+};
+</script>
+<script>
+(() => {
+  const VERSION = 68;   // v68: the mixture of experts is in its own script block and is reached only through one object (window.TremorMixture); what the page does is unchanged
+  const PAGE_SRC = document.getElementById('mixture').textContent;   // the swipe worker is built from parts of it
+  const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
+
+  // ---------- storage (IndexedDB: 'kv' for settings and the model, 'win' for windows) ----------
+  const DB = (() => {
+    let dbp = null;
+    const open = () => dbp || (dbp = new Promise((res, rej) => {
+      const r = indexedDB.open('tremor-identity', 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore('kv'); r.result.createObjectStore('win', { autoIncrement: true }); };
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    }));
+    const tx = async (store, mode, fn) => { const db = await open(); return new Promise((res, rej) => {
+      const t = db.transaction(store, mode), s = t.objectStore(store); let out; const r = fn(s);
+      if (r) r.onsuccess = () => { out = r.result; };
+      t.oncomplete = () => res(out); t.onerror = () => rej(t.error); }); };
+    return {
+      get: k => tx('kv', 'readonly', s => s.get(k)),
+      set: (k, v) => tx('kv', 'readwrite', s => s.put(v, k)),
+      addWins: rows => tx('win', 'readwrite', s => { for (const r of rows) s.add(r); }),
+      allWins: () => tx('win', 'readonly', s => s.getAll()),
+      deleteWins: pred => tx('win', 'readwrite', s => { const c = s.openCursor(); c.onsuccess = () => { const cur = c.result; if (cur) { if (pred(cur.value)) cur.delete(); cur.continue(); } }; }),
+    };
+  })();
+  // red-team harness (ijepa/redteam_*.py + scratch driver): with ?harness in the URL the page's clock and motion input are
+  // driven by window.__H, so simulated pickups run through this exact code faster than real time. Off in normal use.
+  const HARNESS = /[?&]harness\b/.test(location.search);
+  // v56: recording for someone else's background. Opened with ?contribute the page asks for nothing but initials, a flat
+  // rest and four holds, and saves the windows (what Load background reads on the other phone) and the raw samples. No
+  // passkey, no background file, no model, nothing learned. Why: the background on a phone has been people recorded
+  // elsewhere on other phones, and a model taught against them partly learns the recording, not the person (1 Dec 2026,
+  // ijepa/moe_candidates: strangers on the owner's phone accepted about 56% of the time with the Oxford background, about
+  // 2% with a background from the owner's own source). People recorded through this page are the matching background.
+  const CONTRIB = /[?&]contribute\b/.test(location.search), CONTRIB_HOLDS = 4;
+  const told = { get holder() { return holder; }, get person() { return personCode(); }, get scene() { return sceneNow; }, get act() { return mark.act; },
+    get reading() { return rd.open ? 1 : 0; }, get away() { return document.hidden; } };
+  const host = { on: {}, version: VERSION, ios: IOS, harness: HARNESS, contrib: CONTRIB, search: location.search, source: PAGE_SRC, store: DB, told, performance,
+    spawn: text => new Worker(URL.createObjectURL(new Blob([text], { type: 'text/javascript' }))) };
+  const K = window.TremorMixture(host);   // the mixture; everything below reaches it only through K
+
+  const WARN_OTHERS = 3;                                      // other people recorded on this phone below which the page warns that the models are unproven here
+
+  // ---------- context gate (rules and thresholds from context.html v7, run on the 50 Hz stream) ----------
+  const MOVING_LF = 0.6;
+  const STILL_GYRO_MAX = 2.0, MOVING_GYRO = 6;
+  const CTX_NAME = { surface: 'On a surface', still: 'In hand', flat: 'Held flat', lying: 'Lying on back', moving: 'Hand moving',
+    walk_held: 'Walking', walk_swing: 'Walking, swinging', vehicle: 'Vehicle', propped: 'Propped, no hand', none: '' };
+
+  // ---------- state ----------
+  const $ = id => document.getElementById(id);
+  const ui = { start: $('startBtn'), unlock: $('unlockBtn'), hand: $('handBtn'), banner: $('banner'), verdict: $('verdict'), verdictSub: $('verdictSub'),
+    rCtx: $('rCtx'), rOcc: $('rOcc'), rWin: $('rWin'), rEnrol: $('rEnrol'), rDays: $('rDays'), rModel: $('rModel'), rCal: $('rCal'), experts: $('experts'),
+    hOwner: $('hOwner'), hOther: $('hOther'), ownerCode: $('ownerCode'), otherCode: $('otherCode'), status: $('status'), runState: $('runState'), warn: $('warn'), nextTitle: $('nextTitle'), nextSub: $('nextSub'), nextProg: $('nextProg'),
+    nextBar: $('nextBar'), nextBtn: $('nextBtn'), checks: $('checks'), testBtn: $('testBtn'), testRes: $('testRes'), testBody: $('testBody'),
+    testCsv: $('testCsvBtn'), tapStart: $('tapStart'),
+    occBody: document.querySelector('#occTable tbody'), winCsv: $('winCsvBtn'), smpCsv: $('smpCsvBtn'), occCsv: $('occCsvBtn'), swCsv: $('swCsvBtn'),
+    cal: $('calBtn'), reg: $('regBtn'), bg: $('bgBtn'), bgFile: $('bgFile'), train: $('trainBtn'), diag: $('diag'), dataDiag: $('dataDiag'),
+    delOwner: $('delOwnerBtn'), delBg: $('delBgBtn'), ver: $('ver'), signin: $('signin'), nameIn: $('nameIn'), signBtn: $('signBtn'), signOut: $('signOutBtn') };
+  let userName = '';
+  const status = m => { ui.status.textContent = m; };
+  let cred = null;   // owner / bg: windows {person, occ, t, f}
+  let contrib = { holds: 0, saved: 0 };
+  let lastVerdict = { ch: null, cur: null, prior: 0 };
+  let holder = 'owner';
+  let running = false, noEventTimer = null, wakeLock = null;
+  // v57: every saved recording says who and where. On 30 Nov 2026 three samples files were told apart only by words added to
+  // their names by hand, and a day later nobody could say who had held which phone. Each sample now carries the clock time,
+  // the holder and the person; each phone makes itself a label once (phoneId) that goes into every file name and into the
+  // samples and windows files; and a recording for someone else asks for initials every time it is opened.
+  let phoneId = '', contribCode = '', sceneNow = ''; const mark = { scene: '', place: '', act: '' }; let actSince = 0;   // v60: sceneNow, the mark on the recording
+  const anchorH2 = () => Math.max(1, Math.round((K.see.ANCHOR_KEEP_S * 1000 - (K.see.nowMs() - K.see.session.anchorAt)) / 3600e3));
+  const personCode = () => CONTRIB ? (contribCode || 'GUEST') : holder === 'owner' ? (ui.ownerCode.value.trim() || 'me') : ('other:' + (ui.otherCode.value.trim() || 'p'));
+
   // ---------- strong unlock (WebAuthn platform authenticator, verified on this phone only) ----------
   const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
-  const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   async function register() {
     if (!window.PublicKeyCredential) { status('This browser has no passkeys.'); return; }
     try {
@@ -2037,66 +2300,19 @@
     if (!cred) { status('Register a passkey first (Setup).'); return; }
     try {
       const a = await navigator.credentials.get({ publicKey: { challenge: crypto.getRandomValues(new Uint8Array(32)),
-        allowCredentials: [{ type: 'public-key', id: unb64(cred.id) }], userVerification: 'required', timeout: 60000 } });
+        allowCredentials: [{ type: 'public-key', id: K.see.unb64(cred.id) }], userVerification: 'required', timeout: 60000 } });
       const flags = new Uint8Array(a.response.authenticatorData)[32];
       if (!(flags & 4)) { status('The authenticator did not verify the user.'); return; }
-      sessionStart();
+      K.sessionStart();
       status(holder === 'owner' ? 'Signed in. You stay signed in until you put the phone down or the experts can no longer confirm you; windows while signed in teach your model.' : 'Verified, but Someone else is selected: nothing is enrolled.');
       render();
     } catch (err) { status('Strong unlock failed: ' + err.message); }
   }
 
   // ---------- background import ----------
-  async function importFiles(files) {
+  async function importFiles(files) {   // v68: the page reads the files, the mixture takes their text
     let added = 0, note = '';
-    for (const file of files) {
-      const text = await file.text();
-      const rows = [];
-      if (file.name.endsWith('.json')) {
-        const j = JSON.parse(text);
-        if (j.format === 'tremor-identity-swipe-verifier') {
-          swipeVerifier = j; await DB.set('swipeVerifier', j); if (swWorker) swWorker.postMessage({ type: 'verifier', verifier: j });
-          status('Swipe verifier loaded (' + j.trees.length + ' trees): detections are checked as swipe or handling.'); render(); continue;
-        }
-        if (j.format === 'tremor-identity-pairmodel') { status(file.name + ': the pair model was taken out in v55; nothing to load.'); continue; }
-        if (j.format === 'tremor-identity-swipe-models') {
-          swipeModels = j; await DB.set('swipeModels', j); startSwipeWorker(); status('Swipe models loaded.'); render(); continue;
-        }
-        const kind = { 'tremor-identity-swipe-background': 'bg_swipe', 'tremor-identity-background': 'bg', 'tremor-identity-walk-background': 'bg_walk' }[j.format] || null;
-        const nf = kind === 'bg_swipe' ? N_SWIPE : kind === 'bg_walk' ? WALK.N : FEAT.N;
-        if (kind === 'bg_walk' && j.n_features !== nf) { status(file.name + ': this walking background is for an older version of the page. Load identity_walk_background_hmog_v2.json.'); continue; }
-        if (!kind || j.n_features !== nf) { status(file.name + ': not a background or swipe-model file for this page.'); continue; }
-        if (kind === 'bg_walk') {   // one walking background at a time
-          await DB.deleteWins(r => r.kind === 'bg_walk' && r.src !== 'this phone'); bgWalk = bgWalk.filter(r => r.src === 'this phone');
-          gaitModel = null; await DB.set('gaitModel', null);
-        }
-        const all = new Float32Array(unb64(j.f).buffer);
-        if (kind === 'bg') {   // holding backgrounds are not mixed: one from another source replaces the loaded one
-          const src = j.source || file.name, ref = Array.isArray(j.noise_ref) && j.noise_ref.length === 6 ? j.noise_ref.map(Number) : null;
-          const newRef = JSON.stringify(ref) !== JSON.stringify(bgNoiseRef);
-          if (newRef || bg.some(r => r.src !== 'this phone' && r.src !== src)) {
-            await DB.deleteWins(r => r.kind === 'bg' && (newRef || r.src !== 'this phone')); bg = newRef ? [] : bg.filter(r => r.src === 'this phone');
-            model = null; await DB.set('model', null);
-            if (newRef) {   // windows made with the other noise level no longer fit: the holding enrolment starts again
-              const had = owner.length; await DB.deleteWins(r => r.kind === 'owner'); owner = [];
-              bgNoiseRef = ref; await DB.set('bgNoiseRef', ref);
-              if (had) note = ' This background has its own noise level, so the holding enrolment was reset: do 3 pickups with Strong unlock again.';
-            }
-          }
-        }
-        for (let i = 0; i < j.person.length; i++) rows.push({ kind, src: j.source || file.name, person: String(j.person[i]), occ: String(j.occ[i]), t: 0, f: all.slice(i * nf, (i + 1) * nf) });
-      } else {   // a windows CSV saved by this page on any phone: held windows of anyone but this phone's owner
-        const lines = text.trim().split(/\r?\n/), head = lines[0].split(','), col = n => head.indexOf(n), f0 = col('f0');
-        if (f0 < 0) { status(file.name + ': no feature columns.'); continue; }
-        const me = ui.ownerCode.value.trim() || 'me';
-        for (const ln of lines.slice(1)) {
-          const v = ln.split(',');
-          if (v[col('eligible')] !== '1' || v[col('person')] === me) continue;
-          rows.push({ kind: 'bg', src: file.name, person: v[col('person')] + '@' + file.name, occ: v[col('occasion')] + '@' + file.name, t: 0, f: Float32Array.from(v.slice(f0, f0 + FEAT.N), Number) });
-        }
-      }
-      await DB.addWins(rows); for (const r of rows) ({ bg, bg_swipe: bgSw, bg_walk: bgWalk })[r.kind].push(r); added += rows.length;
-    }
+    for (const file of files) { const r = await K.importText(file.name, await file.text(), ui.ownerCode.value.trim() || 'me'); added += r.added; if (r.note) note = r.note; }
     if (added) status('Background: added ' + added + ' windows or swipes.' + note); render();
   }
 
@@ -2104,32 +2320,32 @@
   let test = null, lastTest = null;
   function setHolder(h, code) {
     if (code != null) { ui.otherCode.value = code; DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]); }
-    if (holder !== h) { holder = h; breakStream(); }
+    if (holder !== h) { holder = h; K.breakStream(); }
   }
   // v54: two short tests in place of one. Each begins with an unlocked hold of ~25 s (it signs the owner in, teaches, and gives
   // continuity the eight windows its reference needs: on 1 Dec 2026 two 15 s unlock holds left it with none), and every round
   // starts from the table. 'me': three pickups without an unlock. 'other': the other person three times, then the owner once.
   const TEST_TARGET = 10;   // windows asked for in a round (~25 s of still holding)
   function startTest(kind) {
-    if (!model) { status('The tests need a trained model.'); return; }
+    if (!K.see.model) { status('The tests need a trained model.'); return; }
     let code = '';
     if (kind === 'other') { code = (prompt('Initials of the other person:', ui.otherCode.value) || '').trim(); if (!code) return; }
     const first = { who: 'owner', unlock: true }, me = { who: 'owner' }, them = { who: 'other', code };
-    test = { kind, rounds: kind === 'other' ? [first, them, them, them, me] : [first, me, me, me], i: 0, armed: !occ, results: [], note: '', code };
+    test = { kind, rounds: kind === 'other' ? [first, them, them, them, me] : [first, me, me, me], i: 0, armed: !K.see.occ, results: [], note: '', code };
     if (test.armed) applyRound();
     ui.testRes.hidden = false; renderTest(); render();
   }
   function applyRound() { const r = test.rounds[test.i]; setHolder(r.who, r.who === 'other' ? r.code : null); }
-  function stopTest(msg) { if (test && test.results.length) { lastTest = test; lastTest.saveI = 0; lastTest.endAt = nowMs(); } test = null; setHolder('owner'); status(msg); renderTest(); render(); }
+  function stopTest(msg) { if (test && test.results.length) { lastTest = test; lastTest.saveI = 0; lastTest.endAt = K.see.nowMs(); } test = null; setHolder('owner'); status(msg); renderTest(); render(); }
   function testPickupEnded(o) {
     if (!test.armed) { test.armed = true; applyRound(); render(); return; }   // the pickup the test was started in does not count
     const r = test.rounds[test.i], v = o.fused;
     if (r.unlock && !o.strong) { test.note = 'That pickup was not unlocked, so this round is repeated.'; render(); return; }
     if (o.elig < 2) { test.note = 'That hold was under 10 s still, so this round is repeated.'; render(); return; }
-    test.results.push({ round: test.i + 1, who: r.who === 'owner' ? (userName || 'owner') : r.code, owner: r.who === 'owner', unlock: !!r.unlock, held: Math.round(o.elig * HOP / FS),
-      evidence: v, verdict: v == null ? 'no score' : v >= DECIDE ? 'Hello' : v <= -DECIDE ? 'Impostor' : 'Not sure',
+    test.results.push({ round: test.i + 1, who: r.who === 'owner' ? (userName || 'owner') : r.code, owner: r.who === 'owner', unlock: !!r.unlock, held: Math.round(o.elig * K.see.HOP / K.see.FS),
+      evidence: v, verdict: v == null ? 'no score' : v >= K.see.DECIDE ? 'Hello' : v <= -K.see.DECIDE ? 'Impostor' : 'Not sure',
       idS: o.idAt != null ? Math.round((o.idAt - o.start) / 1000) : null, idVerdict: o.idVerdict || '',
-      out: outcome(o), right: r.unlock ? null : (r.who === 'owner') === !!(o.modelIn || o.shadowBy) });   // right = the models would sign the owner in, and nobody else
+      out: K.see.outcome(o), right: r.unlock ? null : (r.who === 'owner') === !!(o.modelIn || o.shadowBy) });   // right = the models would sign the owner in, and nobody else
     test.note = ''; test.i++;
     if (test.i >= test.rounds.length) {
       const t = test, own = t.results.filter(x => x.owner && !x.unlock), oth = t.results.filter(x => !x.owner);
@@ -2138,14 +2354,14 @@
     } else { applyRound(); renderTest(); render(); }
   }
   function testStep() {
-    const r = test.rounds[test.i], n = test.rounds.length, head = 'Round ' + (test.i + 1) + ' of ' + n + ': ', heldS = occ ? Math.round(occ.elig * HOP / FS) : 0, note = test.note ? ' ' + test.note : '';
+    const r = test.rounds[test.i], n = test.rounds.length, head = 'Round ' + (test.i + 1) + ' of ' + n + ': ', heldS = K.see.occ ? Math.round(K.see.occ.elig * K.see.HOP / K.see.FS) : 0, note = test.note ? ' ' + test.note : '';
     if (!test.armed) return { title: 'Put the phone down flat to begin', sub: 'Every round starts from a table.' };
-    if (!occ) return r.unlock ? { title: head + 'pick it up and tap Strong unlock', sub: 'Then hold it as you normally do for 25 seconds and put it down flat. This shows your models the hold they should recognise next.' + note }
+    if (!K.see.occ) return r.unlock ? { title: head + 'pick it up and tap Strong unlock', sub: 'Then hold it as you normally do for 25 seconds and put it down flat. This shows your models the hold they should recognise next.' + note }
       : r.who === 'owner' ? { title: head + 'pick it up, no unlock', sub: 'Hold it as you normally do for 25 seconds, then put it down flat. Your models decide on their own whether it is you.' + note }
       : { title: head + r.code + ' picks it up from the table', sub: r.code + ' holds it like their own phone for 25 seconds, then puts it down flat. No unlock. Nothing ' + r.code + ' does is learned as you and ' + r.code + ' is never signed in: the page only records what your models would have done.' + note };
-    if (r.unlock && !occ.verified) return { title: head + 'tap Strong unlock', sub: 'Then keep holding it as you normally do.', btn: ['Strong unlock', strongUnlock], prog: occ.elig / TEST_TARGET, progText: heldS + ' of 25 s in hand' };
-    if (occ.elig >= TEST_TARGET) return { title: head + 'done, put it down flat', sub: 'The next round follows a few seconds after it is down.', prog: 1, progText: heldS + ' s in hand' };
-    return { title: head + (r.who === 'owner' ? 'keep holding it…' : r.code + ' keeps holding it…'), sub: 'Sitting or standing, the usual way: read or scroll. No walking.', prog: occ.elig / TEST_TARGET, progText: heldS + ' of 25 s in hand' };
+    if (r.unlock && !K.see.occ.verified) return { title: head + 'tap Strong unlock', sub: 'Then keep holding it as you normally do.', btn: ['Strong unlock', strongUnlock], prog: K.see.occ.elig / TEST_TARGET, progText: heldS + ' of 25 s in hand' };
+    if (K.see.occ.elig >= TEST_TARGET) return { title: head + 'done, put it down flat', sub: 'The next round follows a few seconds after it is down.', prog: 1, progText: heldS + ' s in hand' };
+    return { title: head + (r.who === 'owner' ? 'keep holding it…' : r.code + ' keeps holding it…'), sub: 'Sitting or standing, the usual way: read or scroll. No walking.', prog: K.see.occ.elig / TEST_TARGET, progText: heldS + ' of 25 s in hand' };
   }
   function renderTest() {
     const t = test || lastTest;
@@ -2166,19 +2382,19 @@
   let nextAction = null;
   // v54: where the person is. Three stages, said in the small line above every instruction.
   function stageText() {
-    if (CONTRIB) return 'Recording for someone else' + (running && !measuring && calib.restS.length >= REST_MIN_S ? ' · hold ' + Math.min(contrib.holds + 1, CONTRIB_HOLDS) + ' of ' + CONTRIB_HOLDS : ' · set up');
+    if (CONTRIB) return 'Recording for someone else' + (running && !K.see.measuring && K.see.calib.restS.length >= K.see.REST_MIN_S ? ' · hold ' + Math.min(contrib.holds + 1, CONTRIB_HOLDS) + ' of ' + CONTRIB_HOLDS : ' · set up');
     if (test) return (test.kind === 'other' ? 'Test with ' + test.code : 'Test me') + ' · round ' + Math.min(test.i + 1, test.rounds.length) + ' of ' + test.rounds.length;
-    if (!running || measuring || calib.restS.length < REST_MIN_S || !cred || !bg.length) return 'Stage 1 of 3 · Set up';
-    if (!model || enrolledOcc() < MIN_OCC) return 'Stage 2 of 3 · Teach it your hold · ' + Math.min(enrolledOcc(), MIN_OCC) + ' of ' + MIN_OCC + ' unlocked pickups';
-    return 'Stage 3 of 3 · Use and test' + ((model.nDays || 1) < 4 ? ' · day ' + (model.nDays || 1) + ' of 4' : '');
+    if (!running || K.see.measuring || K.see.calib.restS.length < K.see.REST_MIN_S || !cred || !K.see.bg.length) return 'Stage 1 of 3 · Set up';
+    if (!K.see.model || enrolledOcc() < K.see.MIN_OCC) return 'Stage 2 of 3 · Teach it your hold · ' + Math.min(enrolledOcc(), K.see.MIN_OCC) + ' of ' + K.see.MIN_OCC + ' unlocked pickups';
+    return 'Stage 3 of 3 · Use and test' + ((K.see.model.nDays || 1) < 4 ? ' · day ' + (K.see.model.nDays || 1) + ' of 4' : '');
   }
   // every instruction: the title is the one thing to do now, the line under it says why or what happens next (v54 rewrite)
   function nextStep() {
-    const rd = readyToTrain(), heldS = occ ? Math.round(occ.elig * HOP / FS) : 0;
+    const rd = K.see.readyToTrain(), heldS = K.see.occ ? Math.round(K.see.occ.elig * K.see.HOP / K.see.FS) : 0;
     if (!running) return { title: 'Tap Start', sub: 'Turns on the motion sensors. Keep this page open and on screen while you use the phone.' };
-    if (measuring) return { title: 'Starting…', sub: 'Measuring how fast the sensors report: two seconds.' };
-    if (calib.restS.length < REST_MIN_S) return { title: 'Lay the phone flat on a table', sub: 'Screen up, on a hard surface, hands off. Ten still seconds let the page measure the sensors.',
-      prog: calib.restS.length / REST_MIN_S, progText: calib.restS.length + ' of ' + REST_MIN_S + ' s still' };
+    if (K.see.measuring) return { title: 'Starting…', sub: 'Measuring how fast the sensors report: two seconds.' };
+    if (K.see.calib.restS.length < K.see.REST_MIN_S) return { title: 'Lay the phone flat on a table', sub: 'Screen up, on a hard surface, hands off. Ten still seconds let the page measure the sensors.',
+      prog: K.see.calib.restS.length / K.see.REST_MIN_S, progText: K.see.calib.restS.length + ' of ' + K.see.REST_MIN_S + ' s still' };
     if (CONTRIB) {   // v56: four holds, then two files
       if (contrib.holds >= CONTRIB_HOLDS) {   // shown whether or not the phone is in the hand: people pick it up to tap
         if (contrib.saved >= 2) return { title: 'Thank you: all done', sub: 'Send the two saved files to the person who asked you. If someone else will now record on this phone, tap below: the page starts again and asks for their initials.',
@@ -2188,49 +2404,49 @@
           btn: ['Save ' + what, () => { [saveWindows, saveSamples][contrib.saved](); contrib.saved++; render(); }] };
       }
       const k = Math.min(contrib.holds + 1, CONTRIB_HOLDS), how = k <= 2 ? 'sitting' : 'standing';
-      if (!occ) return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': pick the phone up', sub: 'Hold it ' + how + ', the way you normally do when you read on it, for 30 seconds. Then put it down flat on the table.' };
-      if (occ.elig >= HOLD_TARGET) return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': done, put it down flat', sub: 'The next hold follows a few seconds after it is down.', prog: 1, progText: heldS + ' s in hand' };
-      return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': keep holding it…', sub: 'Read or scroll gently; no walking, and try not to scroll this page.', prog: occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s in hand' };
+      if (!K.see.occ) return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': pick the phone up', sub: 'Hold it ' + how + ', the way you normally do when you read on it, for 30 seconds. Then put it down flat on the table.' };
+      if (K.see.occ.elig >= HOLD_TARGET) return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': done, put it down flat', sub: 'The next hold follows a few seconds after it is down.', prog: 1, progText: heldS + ' s in hand' };
+      return { title: 'Hold ' + k + ' of ' + CONTRIB_HOLDS + ': keep holding it…', sub: 'Read or scroll gently; no walking, and try not to scroll this page.', prog: K.see.occ.elig / HOLD_TARGET, progText: heldS + ' of 30 s in hand' };
     }
     if (!cred) return { title: 'Register a passkey', sub: 'Face ID or Touch ID is the Strong unlock: the one sure sign that it is you. The page learns only from pickups you unlock.', btn: ['Register passkey', register] };
-    if (!bg.length) return { title: 'Load the background file', sub: "It holds other people's motion, so the page can tell yours from theirs. In Files, pick identity_background_oxford.json.", btn: ['Load background', () => ui.bgFile.click()] };
+    if (!K.see.bg.length) return { title: 'Load the background file', sub: "It holds other people's motion, so the page can tell yours from theirs. In Files, pick identity_background_oxford.json.", btn: ['Load background', () => ui.bgFile.click()] };
     if (test) return testStep();
-    if (lastTest && lastTest.saveI < 4 && nowMs() - lastTest.endAt < 600e3) {   // the four files of a test, one tap each (iOS allows one download per tap); v56: it stays when the phone is picked up (in v54 picking it up to tap hid it), for ten minutes
+    if (lastTest && lastTest.saveI < 4 && K.see.nowMs() - lastTest.endAt < 600e3) {   // the four files of a test, one tap each (iOS allows one download per tap); v56: it stays when the phone is picked up (in v54 picking it up to tap hid it), for ten minutes
       const i = lastTest.saveI, what = ['results', 'pickups', 'windows', 'samples'][i];
       return { title: 'Save the test files: ' + (i + 1) + ' of 4', sub: 'Tap to save the ' + what + ' file; the button then moves to the next. Together they record the test. (This card goes away after the fourth file, or in ten minutes.)',
         btn: ['Save ' + what, () => { [saveTest, saveOccasions, saveWindows, saveSamples][i](); lastTest.saveI++; render(); }] };
     }
-    if (holder === 'other') return !occ ? { title: (ui.otherCode.value.trim() || 'The other person') + ' picks the phone up from the table', sub: 'They hold it for 25 seconds and put it down flat. No unlock. Select Owner when you take it back.' }
-      : { title: heldS >= 25 ? 'Done: put the phone down flat' : 'They keep holding it…', sub: 'Recorded as someone else: never learned as you, never signed in.', prog: Math.min(1, occ.elig / TEST_TARGET), progText: heldS + ' of 25 s in hand' };
-    const anchorH = anchored() ? Math.max(1, Math.round((ANCHOR_KEEP_S * 1000 - (nowMs() - session.anchorAt)) / 3600e3)) : 0;
-    if (!occ) return model && enrolledOcc() >= MIN_OCC ? { title: 'Pick the phone up', sub: (policy !== 'models' ? 'Then tap Strong unlock. In this setting every pickup needs one.'
-        : anchorH ? 'Hold it as you normally do. Your models decide whether it is you; if they are not sure within ' + PICKUP_S + ' seconds, tap Strong unlock.'
+    if (holder === 'other') return !K.see.occ ? { title: (ui.otherCode.value.trim() || 'The other person') + ' picks the phone up from the table', sub: 'They hold it for 25 seconds and put it down flat. No unlock. Select Owner when you take it back.' }
+      : { title: heldS >= 25 ? 'Done: put the phone down flat' : 'They keep holding it…', sub: 'Recorded as someone else: never learned as you, never signed in.', prog: Math.min(1, K.see.occ.elig / TEST_TARGET), progText: heldS + ' of 25 s in hand' };
+    const anchorH = K.see.anchored() ? Math.max(1, Math.round((K.see.ANCHOR_KEEP_S * 1000 - (K.see.nowMs() - K.see.session.anchorAt)) / 3600e3)) : 0;
+    if (!K.see.occ) return K.see.model && enrolledOcc() >= K.see.MIN_OCC ? { title: 'Pick the phone up', sub: (K.policy !== 'models' ? 'Then tap Strong unlock. In this setting every pickup needs one.'
+        : anchorH ? 'Hold it as you normally do. Your models decide whether it is you; if they are not sure within ' + K.see.PICKUP_S + ' seconds, tap Strong unlock.'
         : 'Then tap Strong unlock. Your models judge the pickups that follow for 12 hours.') +
-        ((model.nDays || 1) < 4 ? ' It gets better with unlocks on different days and in different places.' : '') }
-      : groupOcc(owner).length >= MIN_OCC && !rd.ok ? { title: 'Pick the phone up and hold it steadily', sub: 'Then tap Strong unlock. Before it can learn you it still needs ' + rd.why.join(', ') + '.',
-          prog: Math.min(1, owner.length / MIN_WIN), progText: owner.length + ' of ' + MIN_WIN + ' still windows' }
+        ((K.see.model.nDays || 1) < 4 ? ' It gets better with unlocks on different days and in different places.' : '') }
+      : K.see.groupOcc(K.see.owner).length >= K.see.MIN_OCC && !rd.ok ? { title: 'Pick the phone up and hold it steadily', sub: 'Then tap Strong unlock. Before it can learn you it still needs ' + rd.why.join(', ') + '.',
+          prog: Math.min(1, K.see.owner.length / K.see.MIN_WIN), progText: K.see.owner.length + ' of ' + K.see.MIN_WIN + ' still windows' }
       : { title: 'Pick the phone up', sub: 'Then tap Strong unlock and hold it as you normally do for 25 seconds. Each unlocked pickup teaches it your hold.' };
-    if (!occ.verified && (!model || enrolledOcc() < MIN_OCC)) return { title: 'Tap Strong unlock', sub: 'Only pickups you unlock teach it who you are.', btn: ['Strong unlock', strongUnlock] };
-    if (model && holder === 'owner') {   // the session model: nothing has to be 'completed'; say what state the pickup is in
-      const learnS = Math.round((occ.enrolled + occ.gEnrolled) * HOP / FS);
-      if ((ctx === 'walk_held' || ctx === 'walk_swing') && session.state === 'in' && occ.verified) return { title: 'Signed in: walking', sub: (!bgWalk.length ? 'Walking is not set up (Setup: load identity_walk_background_hmog_v2.json).'
-        : 'Walk straight on with the phone held up: ' + Math.round(occ.gEnrolled * HOP / FS) + ' s of walking learned.') + ' Walking cannot confirm you yet, so you stay signed in for 2 minutes after the unlock and no longer.' };
-      if (ctx === 'propped') return { title: 'No hand on the phone', sub: 'It reads as propped up, so this pickup ends. Pick it up to go on. (If it is in your hand, switch the no-hand rule off in Setup and tell the developer.)' };
-      if (session.state === 'check') return { title: 'Hold it as you normally do', sub: 'Something changed, and your models are checking that it is still you. A Strong unlock settles it at once.', btn: ['Strong unlock', strongUnlock] };
-      if (session.state === 'in' && occ.verified) return { title: 'Signed in', sub: (learnS < 20 ? 'Keep holding it as you normally do for about 25 seconds, so the page can learn this hold (' + learnS + ' s so far).' : 'This hold is learned (' + learnS + ' s).') + ' Then put it down flat whenever you like.' };
-      if (session.state === 'in') return { title: 'Recognised: signed in', sub: 'Signed in without an unlock (' + session.by + '). Nothing to do.' };
-      if (!occ.pickDone) return { title: 'Hold it as you normally do', sub: 'Your models are deciding whether it is you. That takes 15 to 25 seconds of steady holding.' };
-      return { title: 'Tap Strong unlock', sub: (occ.judged ? 'Your models did not recognise this pickup. An unlock signs you in and teaches them this hold.'
-        : policy === 'unlock' ? 'In this setting every pickup needs one.' : 'After an unlock your models judge the pickups that follow.'), btn: ['Strong unlock', strongUnlock] };
+    if (!K.see.occ.verified && (!K.see.model || enrolledOcc() < K.see.MIN_OCC)) return { title: 'Tap Strong unlock', sub: 'Only pickups you unlock teach it who you are.', btn: ['Strong unlock', strongUnlock] };
+    if (K.see.model && holder === 'owner') {   // the session model: nothing has to be 'completed'; say what state the pickup is in
+      const learnS = Math.round((K.see.occ.enrolled + K.see.occ.gEnrolled) * K.see.HOP / K.see.FS);
+      if ((K.see.ctx === 'walk_held' || K.see.ctx === 'walk_swing') && K.see.session.state === 'in' && K.see.occ.verified) return { title: 'Signed in: walking', sub: (!K.see.bgWalk.length ? 'Walking is not set up (Setup: load identity_walk_background_hmog_v2.json).'
+        : 'Walk straight on with the phone held up: ' + Math.round(K.see.occ.gEnrolled * K.see.HOP / K.see.FS) + ' s of walking learned.') + ' Walking cannot confirm you yet, so you stay signed in for 2 minutes after the unlock and no longer.' };
+      if (K.see.ctx === 'propped') return { title: 'No hand on the phone', sub: 'It reads as propped up, so this pickup ends. Pick it up to go on. (If it is in your hand, switch the no-hand rule off in Setup and tell the developer.)' };
+      if (K.see.session.state === 'check') return { title: 'Hold it as you normally do', sub: 'Something changed, and your models are checking that it is still you. A Strong unlock settles it at once.', btn: ['Strong unlock', strongUnlock] };
+      if (K.see.session.state === 'in' && K.see.occ.verified) return { title: 'Signed in', sub: (learnS < 20 ? 'Keep holding it as you normally do for about 25 seconds, so the page can learn this hold (' + learnS + ' s so far).' : 'This hold is learned (' + learnS + ' s).') + ' Then put it down flat whenever you like.' };
+      if (K.see.session.state === 'in') return { title: 'Recognised: signed in', sub: 'Signed in without an unlock (' + K.see.session.by + '). Nothing to do.' };
+      if (!K.see.occ.pickDone) return { title: 'Hold it as you normally do', sub: 'Your models are deciding whether it is you. That takes 15 to 25 seconds of steady holding.' };
+      return { title: 'Tap Strong unlock', sub: (K.see.occ.judged ? 'Your models did not recognise this pickup. An unlock signs you in and teaches them this hold.'
+        : K.policy === 'unlock' ? 'In this setting every pickup needs one.' : 'After an unlock your models judge the pickups that follow.'), btn: ['Strong unlock', strongUnlock] };
     }
     // progress counts both experts: seconds held still (holding) and detected swipes or scrolls (when the swipe models are loaded)
-    const sw = swipeModels ? occ.swSeen : 0, gw = bgWalk.length ? occ.gSeen : 0, prog = Math.min(1, Math.max(occ.elig / HOLD_TARGET, sw / SWIPE_TARGET, gw / HOLD_TARGET));
-    const progText = heldS + ' of 30 s in hand' + (gw ? ' · ' + Math.round(gw * HOP / FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[ctx] || '').toLowerCase();
-    if (prog >= 1) return { title: 'Done: put the phone down flat', sub: (occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it is down.' +
-      (model || !occ.verified ? '' : rd.ok ? ' Then the model trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText };
-    if (bgWalk.length && (ctx === 'walk_held' || ctx === 'walk_swing')) return { title: ctx === 'walk_swing' ? 'Walking: hold the phone up in front of you' : 'Walking: keep holding it up', sub: 'Walking is learned with the phone held up while you walk straight on. It is shown but does not count yet.', prog, progText };
-    const still = ELIGIBLE.has(ctx);
-    return { title: still ? 'Hold it as you normally do…' : 'Hold it steadier (now: ' + (CTX_NAME[ctx] || 'moving').toLowerCase() + ')', sub: 'Sitting or standing; read or scroll gently. No walking.', prog, progText };
+    const sw = K.see.swipeModels ? K.see.occ.swSeen : 0, gw = K.see.bgWalk.length ? K.see.occ.gSeen : 0, prog = Math.min(1, Math.max(K.see.occ.elig / HOLD_TARGET, sw / SWIPE_TARGET, gw / HOLD_TARGET));
+    const progText = heldS + ' of 30 s in hand' + (gw ? ' · ' + Math.round(gw * K.see.HOP / K.see.FS) + ' s walking' : '') + ' · now: ' + (CTX_NAME[K.see.ctx] || '').toLowerCase();
+    if (prog >= 1) return { title: 'Done: put the phone down flat', sub: (K.see.occ.verified ? 'This pickup is learned' : 'This pickup is scored') + ' once it is down.' +
+      (K.see.model || !K.see.occ.verified ? '' : rd.ok ? ' Then the model trains.' : ' Still needed: ' + rd.why.join(', ') + '.'), prog: 1, progText };
+    if (K.see.bgWalk.length && (K.see.ctx === 'walk_held' || K.see.ctx === 'walk_swing')) return { title: K.see.ctx === 'walk_swing' ? 'Walking: hold the phone up in front of you' : 'Walking: keep holding it up', sub: 'Walking is learned with the phone held up while you walk straight on. It is shown but does not count yet.', prog, progText };
+    const still = K.see.ELIGIBLE.has(K.see.ctx);
+    return { title: still ? 'Hold it as you normally do…' : 'Hold it steadier (now: ' + (CTX_NAME[K.see.ctx] || 'moving').toLowerCase() + ')', sub: 'Sitting or standing; read or scroll gently. No walking.', prog, progText };
   }
   ui.nextBtn.addEventListener('click', () => { if (nextAction) nextAction(); });
 
@@ -2282,10 +2498,10 @@
   }
   function renderReader(verdict) {
     if (!rd.open) return;
-    const t = !running ? 'Stopped: close and tap Start' : !occ ? 'Pick the phone up' :
-      Math.round(occ.elig * HOP / FS) + ' s in hand · ' + occ.swSeen + ' swipe' + (occ.swSeen === 1 ? '' : 's') + ' · ' + verdict.replace(/,.*$/, '');
+    const t = !running ? 'Stopped: close and tap Start' : !K.see.occ ? 'Pick the phone up' :
+      Math.round(K.see.occ.elig * K.see.HOP / K.see.FS) + ' s in hand · ' + K.see.occ.swSeen + ' swipe' + (K.see.occ.swSeen === 1 ? '' : 's') + ' · ' + verdict.replace(/,.*$/, '');
     document.getElementById('rdStat').textContent = t;
-    document.getElementById('rdUnlock').hidden = !(running && occ && !occ.verified && holder === 'owner');
+    document.getElementById('rdUnlock').hidden = !(running && K.see.occ && !K.see.occ.verified && holder === 'owner');
   }
 
   // ---------- live mixture-of-experts panel: gate, experts (off / learning / on / firing), fusion, verdict ----------
@@ -2302,17 +2518,17 @@
   }
   function renderMoE(verdictLLR, label) {
     const box = document.getElementById('moe'); if (!box) return;
-    box.classList.toggle('live', running && !measuring);
-    document.getElementById('moeRate').textContent = running ? (measuring ? 'starting' : rateHz + '/s') : 'off';
-    const walking = ctx === 'walk_held' || ctx === 'walk_swing', inHand = !!occ && !walking && ctx !== 'surface' && ctx !== 'none' && ctx !== 'propped';
-    document.getElementById('moeCtx').textContent = running ? (CTX_NAME[ctx] || '–') : '–';
-    const routes = !running || !occ ? [] : walking ? (ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(ref && ref.snap ? ['continuity'] : []), ...(swipeModels ? ['swipes'] : [])] : [];
-    document.getElementById('moeRoute').textContent = running ? 'routes to: ' + (routes.length ? routes.join(' · ') : 'none (' + (!occ ? 'not in hand' : walking ? 'arm swinging' : 'moving') + ')') : '';
+    box.classList.toggle('live', running && !K.see.measuring);
+    document.getElementById('moeRate').textContent = running ? (K.see.measuring ? 'starting' : K.see.rateHz + '/s') : 'off';
+    const walking = K.see.ctx === 'walk_held' || K.see.ctx === 'walk_swing', inHand = !!K.see.occ && !walking && K.see.ctx !== 'surface' && K.see.ctx !== 'none' && K.see.ctx !== 'propped';
+    document.getElementById('moeCtx').textContent = running ? (CTX_NAME[K.see.ctx] || '–') : '–';
+    const routes = !running || !K.see.occ ? [] : walking ? (K.see.ctx === 'walk_held' ? ['walking'] : []) : inHand ? ['holding', ...(K.see.ref && K.see.ref.snap ? ['continuity'] : []), ...(K.see.swipeModels ? ['swipes'] : [])] : [];
+    document.getElementById('moeRoute').textContent = running ? 'routes to: ' + (routes.length ? routes.join(' · ') : 'none (' + (!K.see.occ ? 'not in hand' : walking ? 'arm swinging' : 'moving') + ')') : '';
     const ex = [
-      ['exHold', !!model, routes.includes('holding'), occ ? occ.hold : null, !model ? Math.min(enrolledOcc(), MIN_OCC) + '/' + MIN_OCC + ' pickups' : occ && occ.over ? 'over ceiling' : occ && occ.unlike ? 'unlike your holds' : occ && occ.recDoubt ? 'record doubts' : occ && occ.n ? (occ.n < SIT_WIN ? 'building · ' + occ.n + ' of ' + SIT_WIN + ' windows' : occ.n + ' windows') : 'ready'],   // v60: the figure is capped by the window count until SIT_WIN
-      ['exCont', !!(occ && ref && ref.snap && model && model.ccalib), routes.includes('continuity'), occ ? occ.cont : null, ref ? (ref.snap ? (occ && occ.cn ? occ.cn + ' windows' : 'ready') : 'ref ' + ref.win.length + '/' + SNAP_WIN) : 'after unlock'],
-      ['exSwipe', !!swModel, routes.includes('swipes'), occ ? occ.swipe : null, !swipeModels ? 'no models' : !swModel ? Math.min(ownerSw.length, MIN_SWIPES) + '/' + MIN_SWIPES : (occ && occ.swSeen ? occ.swSeen + ' swipes' : 'watching') + (SWIPE_VOTES ? '' : ' · no vote')],
-      ['exWalk', !!gaitModel, routes.includes('walking'), occ ? occ.gait : null, !bgWalk.length ? 'no background' : !gaitModel ? Math.min(ownerWalk.length, MIN_WIN) + '/' + MIN_WIN : (occ && occ.gSeen ? occ.gSeen + ' windows' : 'ready') + (WALK_VOTES ? '' : ' · no vote')],
+      ['exHold', !!K.see.model, routes.includes('holding'), K.see.occ ? K.see.occ.hold : null, !K.see.model ? Math.min(enrolledOcc(), K.see.MIN_OCC) + '/' + K.see.MIN_OCC + ' pickups' : K.see.occ && K.see.occ.over ? 'over ceiling' : K.see.occ && K.see.occ.unlike ? 'unlike your holds' : K.see.occ && K.see.occ.recDoubt ? 'record doubts' : K.see.occ && K.see.occ.n ? (K.see.occ.n < K.see.SIT_WIN ? 'building · ' + K.see.occ.n + ' of ' + K.see.SIT_WIN + ' windows' : K.see.occ.n + ' windows') : 'ready'],   // v60: the figure is capped by the window count until SIT_WIN
+      ['exCont', !!(K.see.occ && K.see.ref && K.see.ref.snap && K.see.model && K.see.model.ccalib), routes.includes('continuity'), K.see.occ ? K.see.occ.cont : null, K.see.ref ? (K.see.ref.snap ? (K.see.occ && K.see.occ.cn ? K.see.occ.cn + ' windows' : 'ready') : 'ref ' + K.see.ref.win.length + '/' + K.see.SNAP_WIN) : 'after unlock'],
+      ['exSwipe', !!K.see.swModel, routes.includes('swipes'), K.see.occ ? K.see.occ.swipe : null, !K.see.swipeModels ? 'no models' : !K.see.swModel ? Math.min(K.see.ownerSw.length, K.see.MIN_SWIPES) + '/' + K.see.MIN_SWIPES : (K.see.occ && K.see.occ.swSeen ? K.see.occ.swSeen + ' swipes' : 'watching') + (K.see.SWIPE_VOTES ? '' : ' · no vote')],
+      ['exWalk', !!K.see.gaitModel, routes.includes('walking'), K.see.occ ? K.see.occ.gait : null, !K.see.bgWalk.length ? 'no background' : !K.see.gaitModel ? Math.min(K.see.ownerWalk.length, K.see.MIN_WIN) + '/' + K.see.MIN_WIN : (K.see.occ && K.see.occ.gSeen ? K.see.occ.gSeen + ' windows' : 'ready') + (K.see.WALK_VOTES ? '' : ' · no vote')],
     ];
     for (const [id, trained, routed, v, sub] of ex) {
       const el = document.getElementById(id);
@@ -2323,18 +2539,18 @@
     }
     {   // the likeliness expert. v59: shown as a share, higher is more like the owner: how many of the owner's own enrolled holds are
       // less typical than this pickup (v58 showed the distance over the limit, which fell as the hold got better and read backwards)
-      const el = document.getElementById('exLike'), on = !!like && routes.includes('holding'), n = occ ? occ.lkHist.length : 0, at = like ? Math.round(100 * (1 - like.q)) : 20;
-      const pc = on && n ? likePct(like, likeMed(occ.lkHist)) : null;
+      const el = document.getElementById('exLike'), on = !!K.see.like && routes.includes('holding'), n = K.see.occ ? K.see.occ.lkHist.length : 0, at = K.see.like ? Math.round(100 * (1 - K.see.like.q)) : 20;
+      const pc = on && n ? K.see.likePct(K.see.like, K.see.likeMed(K.see.occ.lkHist)) : null;
       el.classList.toggle('off', !on); el.classList.toggle('on', on); el.style.setProperty('--at', at + '%');
       el.querySelector('.v').textContent = pc == null ? '·' : Math.round(pc) + '%';
-      el.querySelector('.s').textContent = !likeOn ? 'switched off' : !like ? 'needs a trained model' : !on ? 'gated off' : n < LIKE_MIN_K ? n + '/' + LIKE_MIN_K + ' windows · no say yet'
-        : occ.unlike ? 'unlike your own holds (under ' + at + '%): holding has no say' : 'like your own holds · no say (doubts under ' + at + '%)';
+      el.querySelector('.s').textContent = !K.likeOn ? 'switched off' : !K.see.like ? 'needs a trained model' : !on ? 'gated off' : n < K.see.LIKE_MIN_K ? n + '/' + K.see.LIKE_MIN_K + ' windows · no say yet'
+        : K.see.occ.unlike ? 'unlike your own holds (under ' + at + '%): holding has no say' : 'like your own holds · no say (doubts under ' + at + '%)';
       const bar = el.querySelector('.mini i'); bar.style.left = '0'; bar.style.width = (pc == null ? 0 : Math.max(2, pc)) + '%'; bar.style.background = pc != null && pc < at ? 'var(--mark)' : 'var(--good)';
     }
-    const mv = session.votes || {}, mw = { for: 'for', against: 'against', unsure: 'not sure', abstain: 'no say' };
-    document.getElementById('moeFused').textContent = !occ ? 'no pickup' : occ.verified && session.state === 'in' && !occ.hsHist.length ? 'Strong unlock' : 'holding ' + mw[mv.hold || 'unsure'] + ' · continuity ' + mw[mv.cont || 'abstain'] + (like ? ' · likeliness ' + (occ.unlike ? 'doubts' : 'no say') : '') + (recReady() ? ' · record ' + (occ.recDoubt ? 'doubts' : 'no say') : '');
-    const t = label || (verdictLLR == null ? (model ? 'Not sure yet' : 'Learning') : verdictLLR >= DECIDE ? 'Hello' : verdictLLR <= -DECIDE ? 'Impostor' : 'Not sure');
-    const vt = document.getElementById('moeVerdictT'); vt.textContent = t + (occ && occ.idAt != null ? ' · ' + Math.round((occ.idAt - occ.start) / 1000) + ' s' : '');
+    const mv = K.see.session.votes || {}, mw = { for: 'for', against: 'against', unsure: 'not sure', abstain: 'no say' };
+    document.getElementById('moeFused').textContent = !K.see.occ ? 'no pickup' : K.see.occ.verified && K.see.session.state === 'in' && !K.see.occ.hsHist.length ? 'Strong unlock' : 'holding ' + mw[mv.hold || 'unsure'] + ' · continuity ' + mw[mv.cont || 'abstain'] + (K.see.like ? ' · likeliness ' + (K.see.occ.unlike ? 'doubts' : 'no say') : '') + (K.see.recReady() ? ' · record ' + (K.see.occ.recDoubt ? 'doubts' : 'no say') : '');
+    const t = label || (verdictLLR == null ? (K.see.model ? 'Not sure yet' : 'Learning') : verdictLLR >= K.see.DECIDE ? 'Hello' : verdictLLR <= -K.see.DECIDE ? 'Impostor' : 'Not sure');
+    const vt = document.getElementById('moeVerdictT'); vt.textContent = t + (K.see.occ && K.see.occ.idAt != null ? ' · ' + Math.round((K.see.occ.idAt - K.see.occ.start) / 1000) + ' s' : '');
     vt.style.color = t === 'Hello' ? 'var(--good)' : t === 'Impostor' ? 'var(--mark)' : 'var(--ink)';
     renderTrack();
   }
@@ -2348,76 +2564,74 @@
   function renderTrack() {
     const el = document.getElementById('exTrack'); if (!el) return;
     const avg = a => a.reduce((x, y) => x + y, 0) / a.length, hhmm = t => new Date(t).toTimeString().slice(0, 5);
-    const strong = !!(occ && occ.strong), key = occ ? (occ.holder === 'owner' ? 'owner' : occ.person) : track.key;
-    const kept = strong || (occ && track.key !== key) ? [] : track.z.map((z, i) => ({ z, l: hhmm(track.t[i]) }));   // an unlock, or another holder, starts it again
-    const curZ = occ && occ.hz.length >= 2 ? avg(occ.hz) : null, out = !!occ && !strong && (occ.over || (curZ != null && curZ > HOLD_CEIL_Z));   // v50: over the ceiling
-    const cur = occ ? { z: curZ, l: strong ? 'unlocked' : out ? 'over ceiling' : 'now ' + occ.hz.length + '/' + TRACK_WIN, now: true } : null;
-    const shown = cur ? [...kept.slice(-(TRACK_M - 1)), cur] : kept;
+    const strong = !!(K.see.occ && K.see.occ.strong), key = K.see.occ ? (K.see.occ.holder === 'owner' ? 'owner' : K.see.occ.person) : K.see.track.key;
+    const kept = strong || (K.see.occ && K.see.track.key !== key) ? [] : K.see.track.z.map((z, i) => ({ z, l: hhmm(K.see.track.t[i]) }));   // an unlock, or another holder, starts it again
+    const curZ = K.see.occ && K.see.occ.hz.length >= 2 ? avg(K.see.occ.hz) : null, out = !!K.see.occ && !strong && (K.see.occ.over || (curZ != null && curZ > K.see.HOLD_CEIL_Z));   // v50: over the ceiling
+    const cur = K.see.occ ? { z: curZ, l: strong ? 'unlocked' : out ? 'over ceiling' : 'now ' + K.see.occ.hz.length + '/' + K.see.TRACK_WIN, now: true } : null;
+    const shown = cur ? [...kept.slice(-(K.see.TRACK_M - 1)), cur] : kept;
     const have = strong ? [] : shown.filter(s => s.z != null && !(s.now && out)).map(s => s.z);   // an unlocked pickup, or one over the ceiling, is shown but not counted
-    const slots = el.querySelectorAll('.slot'), low = holdNorm ? holdNorm.low : null;
-    const sig = JSON.stringify([shown, have, low, !!holdNorm, key, strong, occ ? occ.over : null]);   // repaint only when something changed
+    const slots = el.querySelectorAll('.slot'), low = K.see.holdNorm ? K.see.holdNorm.low : null;
+    const sig = JSON.stringify([shown, have, low, !!K.see.holdNorm, key, strong, K.see.occ ? K.see.occ.over : null]);   // repaint only when something changed
     if (el.dataset.sig === sig) return; el.dataset.sig = sig;
     const paint = (s, z, label, cls) => { s.className = 'slot' + (cls ? ' ' + cls : ''); s.querySelector('.l').textContent = label; s.querySelector('.v').textContent = z == null ? '·' : fmt(z); };
-    for (let i = 0; i < TRACK_M; i++) { const s = shown[i]; paint(slots[i], s ? s.z : null, s ? s.l : 'pickup ' + (i + 1), s ? (s.now ? 'now' : '') : 'none'); }
-    paint(slots[TRACK_M], have.length ? avg(have) : null, have.length ? 'mean of ' + have.length : 'mean', 'sum' + (have.length ? '' : ' none'));
+    for (let i = 0; i < K.see.TRACK_M; i++) { const s = shown[i]; paint(slots[i], s ? s.z : null, s ? s.l : 'pickup ' + (i + 1), s ? (s.now ? 'now' : '') : 'none'); }
+    paint(slots[K.see.TRACK_M], have.length ? avg(have) : null, have.length ? 'mean of ' + have.length : 'mean', 'sum' + (have.length ? '' : ' none'));
     const ax = document.getElementById('trkAx'), tk = ax.querySelector('em'), pos = z => (50 + Math.max(-3, Math.min(3, z)) / 6 * 100) + '%';
     tk.style.display = low == null ? 'none' : 'block'; if (low != null) tk.style.left = pos(low);
-    const ck = ax.querySelector('em.ceil'); ck.style.display = holdNorm ? 'block' : 'none'; ck.style.left = pos(HOLD_CEIL_Z);   // v50: the ceiling
+    const ck = ax.querySelector('em.ceil'); ck.style.display = K.see.holdNorm ? 'block' : 'none'; ck.style.left = pos(K.see.HOLD_CEIL_Z);   // v50: the ceiling
     ax.querySelectorAll('i').forEach(d => d.remove());
     const dot = (z, cls) => { const d = document.createElement('i'); if (cls) d.className = cls; d.style.left = pos(z); ax.appendChild(d); };
     for (const s of shown) if (s.z != null) dot(s.z, s.now ? 'now' : '');
     if (have.length) dot(avg(have), 'sum');
-    el.classList.toggle('off', !holdNorm);
-    document.getElementById('trkWho').textContent = !holdNorm ? 'needs a trained holding model' : (!key || key === 'owner' ? 'you' : key.replace(/^other:/, '')) + (!recOn ? ' · no vote (switched off)' : !recReady() ? ' · no vote yet' : occ && occ.recDoubt ? ' · doubts: Strong unlock needed' : ' · no say');
-    document.getElementById('trkNote').textContent = !holdNorm ? 'Starts once the holding model has trained.'
+    el.classList.toggle('off', !K.see.holdNorm);
+    document.getElementById('trkWho').textContent = !K.see.holdNorm ? 'needs a trained holding model' : (!key || key === 'owner' ? 'you' : key.replace(/^other:/, '')) + (!K.recOn ? ' · no vote (switched off)' : !K.see.recReady() ? ' · no vote yet' : K.see.occ && K.see.occ.recDoubt ? ' · doubts: Strong unlock needed' : ' · no say');
+    document.getElementById('trkNote').textContent = !K.see.holdNorm ? 'Starts once the holding model has trained.'
       : out ? 'Over the ceiling: steadier than any hold you enrolled, so it is not counted as you and does not teach.'
       : strong ? 'Strong unlock: certain it is you, so the record starts again at the next pickup.'
       : !shown.length ? 'Nothing since the last Strong unlock. A pickup held still for about 10 s joins the record.'
       : '0 is your enrolled average.' + (low == null ? '' : ' Dark tick: nine in ten of the holds you enrolled score right of it; a fresh pickup of yours may not. Red tick: the ceiling.');
   }
 
-  const enrolledOcc = () => groupOcc(owner).length;
+  const enrolledOcc = () => K.see.groupOcc(K.see.owner).length;
   function render() {
-    if (model && enrolledOcc() < MIN_OCC) { model = null; DB.set('model', null); }   // a model needs its confirmed pickups
-    if (swModel && groupOcc(ownerSw).length < MIN_OCC) { swModel = null; DB.set('swModel', null); }
-    if (gaitModel && groupOcc(ownerWalk).length < MIN_OCC) { gaitModel = null; DB.set('gaitModel', null); }
-    const walking = ctx === 'walk_held' || ctx === 'walk_swing';
+    K.prune();   // a model needs its confirmed pickups
+    const walking = K.see.ctx === 'walk_held' || K.see.ctx === 'walk_swing';
     // verdict: the CURRENT pickup's own evidence decides; a put-down and pickup could be anyone, so earlier pickups are
     // added only when they point the same way as this one (they can strengthen a verdict, never create one)
-    const cur = occ && (occ.n || occ.cn || occ.swn || occ.gn) && occ.fused != null ? occ.fused : null;
-    const prior = chain && occ && occ.chain === chain.id ? occ.carry || 0 : 0;
+    const cur = K.see.occ && (K.see.occ.n || K.see.occ.cn || K.see.occ.swn || K.see.occ.gn) && K.see.occ.fused != null ? K.see.occ.fused : null;
+    const prior = K.see.chain && K.see.occ && K.see.occ.chain === K.see.chain.id ? K.see.occ.carry || 0 : 0;
     let ch = cur == null ? null : cur + (prior && Math.sign(prior) === Math.sign(cur) ? prior : 0);
-    if (ch != null && !(model && model.nDays >= IMPOSTOR_DAYS)) ch = Math.max(ch, -DECIDE + 0.01);   // too few enrolment days: no Impostor verdict
-    const sIn = !!occ && session.state === 'in', sChk = !!occ && session.state === 'check', sPend = !!occ && session.state === 'out' && !occ.pickDone && holder === 'owner';
+    if (ch != null && !(K.see.model && K.see.model.nDays >= K.see.IMPOSTOR_DAYS)) ch = Math.max(ch, -K.see.DECIDE + 0.01);   // too few enrolment days: no Impostor verdict
+    const sIn = !!K.see.occ && K.see.session.state === 'in', sChk = !!K.see.occ && K.see.session.state === 'check', sPend = !!K.see.occ && K.see.session.state === 'out' && !K.see.occ.pickDone && holder === 'owner';
     lastVerdict = { ch, cur, prior };
     // time to identify: seconds from the pickup to this pickup's first Hello or Impostor
-    if (occ && model && ch != null && occ.idAt == null && Math.abs(ch) >= DECIDE) { occ.idAt = nowMs(); occ.idVerdict = ch > 0 ? 'Hello' : 'Impostor'; }
-    const idS = occ && occ.idAt != null ? Math.round((occ.idAt - occ.start) / 1000) : null;
-    const timing = !running || !occ || !model ? '' : idS != null ? ' Identified in ' + idS + ' s.' : ' Checking… ' + Math.round((nowMs() - occ.start) / 1000) + ' s.';
+    if (K.see.occ && K.see.model && ch != null && K.see.occ.idAt == null && Math.abs(ch) >= K.see.DECIDE) { K.see.occ.idAt = K.see.nowMs(); K.see.occ.idVerdict = ch > 0 ? 'Hello' : 'Impostor'; }
+    const idS = K.see.occ && K.see.occ.idAt != null ? Math.round((K.see.occ.idAt - K.see.occ.start) / 1000) : null;
+    const timing = !running || !K.see.occ || !K.see.model ? '' : idS != null ? ' Identified in ' + idS + ' s.' : ' Checking… ' + Math.round((K.see.nowMs() - K.see.occ.start) / 1000) + ' s.';
     const who = userName || 'there';
     let title = 'Locked', col = '#5E6B7C';
     if (!running) title = userName ? 'Signed in as ' + userName : 'Tap Start';
     else if (sIn) { title = 'Hello, ' + who; col = '#2E8B57'; }
     else if (sChk) { title = 'Checking it is still you…'; col = '#B7791F'; }
     else if (sPend) { title = 'Checking who this is…'; col = '#B7791F'; }
-    else if (!model) title = 'Learning you, ' + who;
-    else if (!occ) title = 'Pick the phone up, ' + who;
-    else if (ch != null && ch <= -DECIDE) { title = 'Locked: this does not look like you'; col = '#C8462B'; }
+    else if (!K.see.model) title = 'Learning you, ' + who;
+    else if (!K.see.occ) title = 'Pick the phone up, ' + who;
+    else if (ch != null && ch <= -K.see.DECIDE) { title = 'Locked: this does not look like you'; col = '#C8462B'; }
     const odds = v => v >= 0 ? Math.min(9999, Math.exp(v)).toFixed(v > 4.6 ? 0 : 1) + ' to 1 for ' + who : Math.min(9999, Math.exp(-v)).toFixed(-v > 4.6 ? 0 : 1) + ' to 1 against';
-    const voteWord = { for: 'for you', against: 'against', unsure: 'not sure', abstain: 'no say' }, sv = session.votes || {};
-    const votesText = 'Votes: continuity ' + voteWord[sv.cont || 'abstain'] + ', holding ' + voteWord[sv.hold || 'unsure'] + (gaitModel ? ', walking ' + voteWord[sv.walk || 'unsure'] : '') + (like ? ', likeliness ' + (occ && occ.unlike ? 'doubts this hold' : 'no say') : '') + (recReady() ? ', pickup record ' + (occ && occ.recDoubt ? 'doubts' : 'no say') : '') + '.';
+    const voteWord = { for: 'for you', against: 'against', unsure: 'not sure', abstain: 'no say' }, sv = K.see.session.votes || {};
+    const votesText = 'Votes: continuity ' + voteWord[sv.cont || 'abstain'] + ', holding ' + voteWord[sv.hold || 'unsure'] + (K.see.gaitModel ? ', walking ' + voteWord[sv.walk || 'unsure'] : '') + (K.see.like ? ', likeliness ' + (K.see.occ && K.see.occ.unlike ? 'doubts this hold' : 'no say') : '') + (K.see.recReady() ? ', pickup record ' + (K.see.occ && K.see.occ.recDoubt ? 'doubts' : 'no say') : '') + '.';
     // after a Strong unlock the greeting is the unlock's; say what the holding model itself makes of this pickup
     const holdSays = sv.hold === 'for' ? 'Your holding model recognises you too.' : sv.hold === 'against' ? 'Your holding model does not think this is you.'
-      : !model ? 'You have no holding model yet.' : !occ || !occ.hsHist || !occ.hsHist.length ? 'Your holding model has not judged this pickup yet.' : 'Your holding model is not sure yet.';
+      : !K.see.model ? 'You have no holding model yet.' : !K.see.occ || !K.see.occ.hsHist || !K.see.occ.hsHist.length ? 'Your holding model has not judged this pickup yet.' : 'Your holding model is not sure yet.';
     ui.verdict.textContent = title; ui.banner.style.background = col;
-    ui.verdictSub.textContent = running && !model ? (training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(groupOcc(owner).length, MIN_OCC) + ' of ' + MIN_OCC + '. Follow the next step below.')
-      : sIn ? (occ.verified ? 'Signed in by your Strong unlock, not by your models. ' + holdSays : 'Recognised by your models, with no Strong unlock: ' + session.by + '.') + ' Lasts until you put it down. ' + votesText
-      : sPend ? 'Your models are judging this pickup. ' + votesText + ' Strong unlock needed in ' + Math.max(0, Math.ceil(PICKUP_S - dataS(occ.startI))) + ' s unless one of them recognises you.'
-      : sChk ? 'Something changed. ' + votesText + ' Signing out in ' + Math.max(0, Math.ceil(CHECK_S - dataS(session.lastForI))) + ' s unless an expert confirms you.'
-      : !occ ? (session.why ? 'Signed out: ' + session.why + '.' : 'Strong unlock signs you in.')
-      : 'Tap Strong unlock to sign in.' + (session.why ? ' Signed out: ' + session.why + '.' : '') + ' Motion alone: ' +
-        (ch == null ? 'no view yet' : (ch >= DECIDE ? 'looks like you' : ch <= -DECIDE ? 'does not look like you' : 'not sure') + ' (' + fmt(ch) + ')') + '.' + timing;
-    renderMoE(ch, sIn ? 'Hello' : sChk || sPend ? 'Checking' : occ && model ? 'Locked' : null);
+    ui.verdictSub.textContent = running && !K.see.model ? (K.see.training ? 'Training now.' : 'Confirmed pickups: ' + Math.min(K.see.groupOcc(K.see.owner).length, K.see.MIN_OCC) + ' of ' + K.see.MIN_OCC + '. Follow the next step below.')
+      : sIn ? (K.see.occ.verified ? 'Signed in by your Strong unlock, not by your models. ' + holdSays : 'Recognised by your models, with no Strong unlock: ' + K.see.session.by + '.') + ' Lasts until you put it down. ' + votesText
+      : sPend ? 'Your models are judging this pickup. ' + votesText + ' Strong unlock needed in ' + Math.max(0, Math.ceil(K.see.PICKUP_S - K.see.dataS(K.see.occ.startI))) + ' s unless one of them recognises you.'
+      : sChk ? 'Something changed. ' + votesText + ' Signing out in ' + Math.max(0, Math.ceil(K.see.CHECK_S - K.see.dataS(K.see.session.lastForI))) + ' s unless an expert confirms you.'
+      : !K.see.occ ? (K.see.session.why ? 'Signed out: ' + K.see.session.why + '.' : 'Strong unlock signs you in.')
+      : 'Tap Strong unlock to sign in.' + (K.see.session.why ? ' Signed out: ' + K.see.session.why + '.' : '') + ' Motion alone: ' +
+        (ch == null ? 'no view yet' : (ch >= K.see.DECIDE ? 'looks like you' : ch <= -K.see.DECIDE ? 'does not look like you' : 'not sure') + ' (' + fmt(ch) + ')') + '.' + timing;
+    renderMoE(ch, sIn ? 'Hello' : sChk || sPend ? 'Checking' : K.see.occ && K.see.model ? 'Locked' : null);
     renderReader(title);
     const ns = nextStep();
     if (CONTRIB) { ui.verdict.textContent = 'Recording for someone else'; ui.banner.style.background = '#5E6B7C'; ui.verdictSub.textContent = 'Only how the phone moves while you hold it is recorded. Nothing is sent anywhere: you save two files and pass them on yourself.'; }
@@ -2425,64 +2639,64 @@
     ui.nextSub.textContent = (ns.progText ? ns.progText + '. ' : '') + (ns.sub || '');
     ui.nextProg.hidden = ns.prog == null; if (ns.prog != null) ui.nextBar.style.width = Math.round(100 * ns.prog) + '%';
     ui.nextBtn.hidden = !ns.btn; if (ns.btn) { ui.nextBtn.textContent = ns.btn[0]; nextAction = ns.btn[1]; }
-    const mat = maturity(), nOcc = groupOcc(owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
-    ui.checks.innerHTML = ck(calib.restS.length >= REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(bg.length > 0, 'Background') +
-      (model ? ck(policy !== 'models' || anchored(), policy !== 'models' ? 'Unlock every pickup' : anchored() ? 'Models decide · unlock valid ' + anchorH2() + ' h' : 'Models decide · needs a Strong unlock') : '') +
-      ck(mat.days >= IMPOSTOR_DAYS, 'Maturity ' + mat.days + 'd · ' + mat.angles + ' angles' + (mat.judged ? ' · ' + mat.rec + '/' + mat.judged + ' recognised' : '')) +
-      ck(nOcc >= MIN_OCC, 'Pickups ' + Math.min(nOcc, MIN_OCC) + ' of ' + MIN_OCC) + ck(!!model, 'Model' + (!model ? '' : model.nOcc >= 8 && model.eer4 != null ? ' · est. error ' + Math.round(100 * model.eer4) + '% vs background' + (quarDays.length ? ' · ' + quarDays.length + ' day' + (quarDays.length > 1 ? 's' : '') + ' set aside' : refused ? ' · latest learning not adopted' : '') : ' · est. error after 8 pickups')) +
-      ck(speedTier().name !== 'careful', policy === 'models' ? 'Sign-in ~13 to 18 s' : 'Evidence ~' + speedTier().secs + ' s') +
-      (swipeModels ? ck(!!swModel, swModel ? 'Swipes' : 'Swipes ' + Math.min(ownerSw.length, MIN_SWIPES) + ' of ' + MIN_SWIPES) : '') +
-      (bgWalk.length ? ck(!!gaitModel, gaitModel ? 'Walking' : 'Walking ' + Math.min(ownerWalk.length, MIN_WIN) + ' of ' + MIN_WIN) : '');
-    ui.rCtx.textContent = CTX_NAME[ctx] || '';
-    ui.runState.textContent = !running ? '● Stopped' : measuring ? '● Starting: measuring the sample rate' : '● Live · ' + rateHz + ' samples/s' + (training ? ' · training' : '') + (sceneNow ? ' · marked: ' + sceneNow : '');
-    ui.runState.className = 'runstate' + (!running ? '' : measuring ? ' starting' : ' live');
-    ui.rCal.textContent = calib.restS.length >= REST_MIN_S ? 'done ✓' : calib.restS.length + ' of ' + REST_MIN_S + ' s';
-    ui.rOcc.textContent = occ ? Math.round(occ.held) + (occ.verified ? ' ✓' : '') : '';
-    ui.rWin.textContent = occ ? occ.n || (occ.verified ? occ.enrolled : 0) : '';
-    const occs = groupOcc(owner);
+    const mat = K.see.maturity(), nOcc = K.see.groupOcc(K.see.owner).length, ck = (ok, label) => '<span class="chk' + (ok ? ' ok' : '') + '">' + (ok ? '✓ ' : '○ ') + label + '</span>';
+    ui.checks.innerHTML = ck(K.see.calib.restS.length >= K.see.REST_MIN_S, 'Calibrated') + ck(!!cred, 'Passkey') + ck(K.see.bg.length > 0, 'Background') +
+      (K.see.model ? ck(K.policy !== 'models' || K.see.anchored(), K.policy !== 'models' ? 'Unlock every pickup' : K.see.anchored() ? 'Models decide · unlock valid ' + anchorH2() + ' h' : 'Models decide · needs a Strong unlock') : '') +
+      ck(mat.days >= K.see.IMPOSTOR_DAYS, 'Maturity ' + mat.days + 'd · ' + mat.angles + ' angles' + (mat.judged ? ' · ' + mat.rec + '/' + mat.judged + ' recognised' : '')) +
+      ck(nOcc >= K.see.MIN_OCC, 'Pickups ' + Math.min(nOcc, K.see.MIN_OCC) + ' of ' + K.see.MIN_OCC) + ck(!!K.see.model, 'Model' + (!K.see.model ? '' : K.see.model.nOcc >= 8 && K.see.model.eer4 != null ? ' · est. error ' + Math.round(100 * K.see.model.eer4) + '% vs background' + (K.see.quarDays.length ? ' · ' + K.see.quarDays.length + ' day' + (K.see.quarDays.length > 1 ? 's' : '') + ' set aside' : K.see.refused ? ' · latest learning not adopted' : '') : ' · est. error after 8 pickups')) +
+      ck(K.see.speedTier().name !== 'careful', K.policy === 'models' ? 'Sign-in ~13 to 18 s' : 'Evidence ~' + K.see.speedTier().secs + ' s') +
+      (K.see.swipeModels ? ck(!!K.see.swModel, K.see.swModel ? 'Swipes' : 'Swipes ' + Math.min(K.see.ownerSw.length, K.see.MIN_SWIPES) + ' of ' + K.see.MIN_SWIPES) : '') +
+      (K.see.bgWalk.length ? ck(!!K.see.gaitModel, K.see.gaitModel ? 'Walking' : 'Walking ' + Math.min(K.see.ownerWalk.length, K.see.MIN_WIN) + ' of ' + K.see.MIN_WIN) : '');
+    ui.rCtx.textContent = CTX_NAME[K.see.ctx] || '';
+    ui.runState.textContent = !running ? '● Stopped' : K.see.measuring ? '● Starting: measuring the sample rate' : '● Live · ' + K.see.rateHz + ' samples/s' + (K.see.training ? ' · training' : '') + (sceneNow ? ' · marked: ' + sceneNow : '');
+    ui.runState.className = 'runstate' + (!running ? '' : K.see.measuring ? ' starting' : ' live');
+    ui.rCal.textContent = K.see.calib.restS.length >= K.see.REST_MIN_S ? 'done ✓' : K.see.calib.restS.length + ' of ' + K.see.REST_MIN_S + ' s';
+    ui.rOcc.textContent = K.see.occ ? Math.round(K.see.occ.held) + (K.see.occ.verified ? ' ✓' : '') : '';
+    ui.rWin.textContent = K.see.occ ? K.see.occ.n || (K.see.occ.verified ? K.see.occ.enrolled : 0) : '';
+    const occs = K.see.groupOcc(K.see.owner);
     ui.rEnrol.textContent = occs.length;
-    ui.rDays.textContent = new Set(owner.map(x => new Date(x.t).toDateString())).size;
-    ui.rModel.textContent = training ? 'training' : model ? (model.eer4 != null ? (100 * model.eer4).toFixed(0) + '% EER' : 'trained') : 'none';
-    const hSub = !model ? 'Needs: ' + readyToTrain().why.join(', ') : occ && occ.n ? occ.n + ' window(s) in hand this pickup' + (occ.nIn ? ', mean score ' + (occ.sum / occ.nIn).toFixed(2) : '') + (occ.unlike ? '; unlike your own holds, so holding has no say' : '') + (occ.recDoubt ? '; your last pickups together score below your usual, so holding has no say' : '') + (occ.over ? '; over the ceiling (steadier than your holds): not counted' : occ.ceilN ? '; ' + occ.ceilN + ' over the ceiling, not counted' : '') : 'Waits for 5 s in hand';
-    const cSub = !occ || !ref ? 'Starts after a strong unlock; the reference is kept 10 min across put-downs' : !ref.snap ? 'Reference ' + ref.win.length + ' of ' + SNAP_WIN + ' windows' : occ.cont == null ? (model && model.ccalib ? 'Snapshot ready' : 'Snapshot ready, uncalibrated until trained') : occ.cn + ' window(s) against the snapshot';
+    ui.rDays.textContent = new Set(K.see.owner.map(x => new Date(x.t).toDateString())).size;
+    ui.rModel.textContent = K.see.training ? 'training' : K.see.model ? (K.see.model.eer4 != null ? (100 * K.see.model.eer4).toFixed(0) + '% EER' : 'trained') : 'none';
+    const hSub = !K.see.model ? 'Needs: ' + K.see.readyToTrain().why.join(', ') : K.see.occ && K.see.occ.n ? K.see.occ.n + ' window(s) in hand this pickup' + (K.see.occ.nIn ? ', mean score ' + (K.see.occ.sum / K.see.occ.nIn).toFixed(2) : '') + (K.see.occ.unlike ? '; unlike your own holds, so holding has no say' : '') + (K.see.occ.recDoubt ? '; your last pickups together score below your usual, so holding has no say' : '') + (K.see.occ.over ? '; over the ceiling (steadier than your holds): not counted' : K.see.occ.ceilN ? '; ' + K.see.occ.ceilN + ' over the ceiling, not counted' : '') : 'Waits for 5 s in hand';
+    const cSub = !K.see.occ || !K.see.ref ? 'Starts after a strong unlock; the reference is kept 10 min across put-downs' : !K.see.ref.snap ? 'Reference ' + K.see.ref.win.length + ' of ' + K.see.SNAP_WIN + ' windows' : K.see.occ.cont == null ? (K.see.model && K.see.model.ccalib ? 'Snapshot ready' : 'Snapshot ready, uncalibrated until trained') : K.see.occ.cn + ' window(s) against the snapshot';
     ui.experts.innerHTML =
-      expertCard('Holding (grip, tilt, tremor)', occ ? occ.hold : null, hSub, !model) +
-      expertCard('Continuity (same hold as your reference)', occ ? occ.cont : null, cSub, !(occ && ref && ref.snap)) +
-      expertCard('This pickup, fused', occ ? occ.fused : null, 'Holding and continuity, correlation ' + ((model && model.rho != null ? model.rho : DEFAULT_RHO).toFixed(2)) + ' removed', !occ || occ.fused == null) +
-      expertCard('Walking (gait)', occ ? occ.gait : null, !bgWalk.length ? 'Load identity_walk_background_hmog_v2.json (Setup: Load background) to turn this on'
-        : !gaitModel ? 'Learning: ' + ownerWalk.length + ' of ' + MIN_WIN + ' walking windows from confirmed pickups (' + groupOcc(ownerWalk).length + ' of ' + MIN_OCC + ' pickups)'
-        : (WALK_VOTES ? '' : 'Shown only, no vote yet. ') + (ctx === 'walk_swing' ? 'Arm swinging: only walking with the phone held up is scored' : occ && occ.gSeen ? occ.gSeen + ' straight walking window(s) this pickup' : 'Scores walking straight on with the phone held up'), !(occ && occ.gait != null)) +
-      expertCard('Swipes and scrolls', occ ? occ.swipe : null, !swipeModels ? 'Load the swipe models file (Setup) to turn this on' : !swWorkerOk ? 'Swipe detector could not start in this browser'
-        : !swModel ? 'Learning: ' + ownerSw.length + ' of ' + MIN_SWIPES + ' swipes from confirmed pickups (' + groupOcc(ownerSw).length + ' of ' + MIN_OCC + ' pickups)'
-        : occ ? occ.swSeen + ' swipe(s) or scroll(s) this pickup' : 'Scores swipes and scrolls while the phone is in hand', !(occ && occ.swipe != null));
+      expertCard('Holding (grip, tilt, tremor)', K.see.occ ? K.see.occ.hold : null, hSub, !K.see.model) +
+      expertCard('Continuity (same hold as your reference)', K.see.occ ? K.see.occ.cont : null, cSub, !(K.see.occ && K.see.ref && K.see.ref.snap)) +
+      expertCard('This pickup, fused', K.see.occ ? K.see.occ.fused : null, 'Holding and continuity, correlation ' + ((K.see.model && K.see.model.rho != null ? K.see.model.rho : K.see.DEFAULT_RHO).toFixed(2)) + ' removed', !K.see.occ || K.see.occ.fused == null) +
+      expertCard('Walking (gait)', K.see.occ ? K.see.occ.gait : null, !K.see.bgWalk.length ? 'Load identity_walk_background_hmog_v2.json (Setup: Load background) to turn this on'
+        : !K.see.gaitModel ? 'Learning: ' + K.see.ownerWalk.length + ' of ' + K.see.MIN_WIN + ' walking windows from confirmed pickups (' + K.see.groupOcc(K.see.ownerWalk).length + ' of ' + K.see.MIN_OCC + ' pickups)'
+        : (K.see.WALK_VOTES ? '' : 'Shown only, no vote yet. ') + (K.see.ctx === 'walk_swing' ? 'Arm swinging: only walking with the phone held up is scored' : K.see.occ && K.see.occ.gSeen ? K.see.occ.gSeen + ' straight walking window(s) this pickup' : 'Scores walking straight on with the phone held up'), !(K.see.occ && K.see.occ.gait != null)) +
+      expertCard('Swipes and scrolls', K.see.occ ? K.see.occ.swipe : null, !K.see.swipeModels ? 'Load the swipe models file (Setup) to turn this on' : !K.see.swWorkerOk ? 'Swipe detector could not start in this browser'
+        : !K.see.swModel ? 'Learning: ' + K.see.ownerSw.length + ' of ' + K.see.MIN_SWIPES + ' swipes from confirmed pickups (' + K.see.groupOcc(K.see.ownerSw).length + ' of ' + K.see.MIN_OCC + ' pickups)'
+        : K.see.occ ? K.see.occ.swSeen + ' swipe(s) or scroll(s) this pickup' : 'Scores swipes and scrolls while the phone is in hand', !(K.see.occ && K.see.occ.swipe != null));
     ui.hOwner.setAttribute('aria-pressed', String(holder === 'owner')); ui.hOther.setAttribute('aria-pressed', String(holder === 'other'));
-    ui.train.disabled = training || !readyToTrain().ok;
-    ui.testBtn.disabled = !running || measuring || !model; ui.testBtn.textContent = test ? 'Stop the test' : 'Test me';
+    ui.train.disabled = K.see.training || !K.see.readyToTrain().ok;
+    ui.testBtn.disabled = !running || K.see.measuring || !K.see.model; ui.testBtn.textContent = test ? 'Stop the test' : 'Test me';
     { const o = document.getElementById('testOtherBtn'); o.disabled = ui.testBtn.disabled || !!test; o.hidden = !!test; }
     document.getElementById('nextStage').textContent = stageText();
     ui.tapStart.hidden = running || !userName;
-    ui.diag.textContent = 'Rate ' + (rateHz || '–') + '/s. Rest seconds ' + calib.restS.length + (calib.restS.length < REST_MIN_S ? ' (need ' + REST_MIN_S + ': lay the phone flat; nothing is scored before)' : '') +
-      ', accel gain ' + calib.gain.toFixed(4) + ', gyro bias ' + calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (calib.accelSign > 0 ? '+' : '−') +
-      ', gyro axes x=' + 'αβγ'[calib.gmap[0]] + ' y=' + 'αβγ'[calib.gmap[1]] + ' z=' + 'αβγ'[calib.gmap[2]] + (calib.gsign < 0 ? ' (negated)' : '') +
-      (gyroCorr != null ? ', agreement ' + gyroCorr.toFixed(2) + (gyroBest > gyroCorr + 0.05 ? ' (best other ' + gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
-      (() => { const nl = noiseLevels(); return ' Sensor noise ' + (nl.n >= REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; holding windows matched to the background (' + (bgNoiseRef ? 'its own level' : 'H-MOG level') + ') by adding accel ' + noiseFor(bgNoiseRef || NOISE_REF).slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + noiseFor(bgNoiseRef || NOISE_REF).slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
-    const srcs = {}; for (const r of bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
-    ui.dataDiag.textContent = modelText() + maturityText(mat) + ' Track record (no vote): ' + (track.z.length ? track.z.length + ' pickup' + (track.z.length === 1 ? '' : 's') + ' by the same holder since the last Strong unlock, mean ' + (track.z.reduce((x, y) => x + y, 0) / track.z.length).toFixed(1) + ' (0 is your enrolled average)' : 'nothing since the last Strong unlock') + '.' + ' Verdict speed: ' + speedTier().name + ' (~' + speedTier().secs + ' s)' + (speedTier().next ? ', ' + speedTier().next : '') + '; a pickup is signed in by holding alone after ' + HOLD_MIN_K + ' windows or more (~18 s). Walking: yours ' + ownerWalk.length + ', background ' + bgWalk.length + ' from ' + new Set(bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (swipeVerifier ? 'loaded' : 'none') + ', yours ' + ownerSw.length + ', background ' + bgSw.length + ' from ' + new Set(bgSw.map(r => r.person)).size + ' people. ' +
-      'Owner: ' + owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (model ? ' (model calibrated by leaving out a ' + (model.cvBy || 'pickup') + (model.nDays >= IMPOSTOR_DAYS ? '' : '; Impostor verdicts start at ' + IMPOSTOR_DAYS + ' enrolled days') + ')' : '') + '. Background: ' + bg.length + ' windows from ' + new Set(bg.map(r => r.person)).size + ' people' +
-      (bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (model && model.calib ? ' Calibration slope ' + model.calib.a1.toFixed(2) + ', continuity ' + (model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
+    ui.diag.textContent = 'Rate ' + (K.see.rateHz || '–') + '/s. Rest seconds ' + K.see.calib.restS.length + (K.see.calib.restS.length < K.see.REST_MIN_S ? ' (need ' + K.see.REST_MIN_S + ': lay the phone flat; nothing is scored before)' : '') +
+      ', accel gain ' + K.see.calib.gain.toFixed(4) + ', gyro bias ' + K.see.calib.bias.map(v => v.toFixed(4)).join(' ') + ' rad/s. Accel sign ' + (K.see.calib.accelSign > 0 ? '+' : '−') +
+      ', gyro axes x=' + 'αβγ'[K.see.calib.gmap[0]] + ' y=' + 'αβγ'[K.see.calib.gmap[1]] + ' z=' + 'αβγ'[K.see.calib.gmap[2]] + (K.see.calib.gsign < 0 ? ' (negated)' : '') +
+      (K.see.gyroCorr != null ? ', agreement ' + K.see.gyroCorr.toFixed(2) + (K.see.gyroBest > K.see.gyroCorr + 0.05 ? ' (best other ' + K.see.gyroBest.toFixed(2) + ')' : '') : ', agreement: move the phone around') + '. Passkey ' + (cred ? 'registered' : 'none') + '.' +
+      (() => { const nl = K.see.noiseLevels(); return ' Sensor noise ' + (nl.n >= K.see.REST_MIN_S ? 'accel ' + nl.own.slice(0, 3).map(v => v.toFixed(4)).join(' ') + ' m/s², gyro ' + nl.own.slice(3).map(v => v.toFixed(5)).join(' ') + ' rad/s' : 'not measured yet (' + nl.n + ' rest s)') + '; holding windows matched to the background (' + (K.see.bgNoiseRef ? 'its own level' : 'H-MOG level') + ') by adding accel ' + K.see.noiseFor(K.see.bgNoiseRef || K.see.NOISE_REF).slice(0, 3).map(v => v.toFixed(3)).join(' ') + ', gyro ' + K.see.noiseFor(K.see.bgNoiseRef || K.see.NOISE_REF).slice(3).map(v => v.toFixed(4)).join(' ') + '.'; })();
+    const srcs = {}; for (const r of K.see.bg) srcs[r.src] = (srcs[r.src] || 0) + 1;
+    ui.dataDiag.textContent = K.see.modelText() + K.see.maturityText(mat) + ' Track record (no vote): ' + (K.see.track.z.length ? K.see.track.z.length + ' pickup' + (K.see.track.z.length === 1 ? '' : 's') + ' by the same holder since the last Strong unlock, mean ' + (K.see.track.z.reduce((x, y) => x + y, 0) / K.see.track.z.length).toFixed(1) + ' (0 is your enrolled average)' : 'nothing since the last Strong unlock') + '.' + ' Verdict speed: ' + K.see.speedTier().name + ' (~' + K.see.speedTier().secs + ' s)' + (K.see.speedTier().next ? ', ' + K.see.speedTier().next : '') + '; a pickup is signed in by holding alone after ' + K.see.HOLD_MIN_K + ' windows or more (~18 s). Walking: yours ' + K.see.ownerWalk.length + ', background ' + K.see.bgWalk.length + ' from ' + new Set(K.see.bgWalk.map(r => r.person)).size + ' people. Swipes: models ' + (K.see.swipeModels ? 'loaded' : 'not loaded') + ', verifier ' + (K.see.swipeVerifier ? 'loaded' : 'none') + ', yours ' + K.see.ownerSw.length + ', background ' + K.see.bgSw.length + ' from ' + new Set(K.see.bgSw.map(r => r.person)).size + ' people. ' +
+      'Owner: ' + K.see.owner.length + ' windows, ' + occs.length + ' pickups on ' + new Set(K.see.owner.map(r => Math.floor(r.t / 864e5))).size + ' day(s)' + (K.see.model ? ' (model calibrated by leaving out a ' + (K.see.model.cvBy || 'pickup') + (K.see.model.nDays >= K.see.IMPOSTOR_DAYS ? '' : '; Impostor verdicts start at ' + K.see.IMPOSTOR_DAYS + ' enrolled days') + ')' : '') + '. Background: ' + K.see.bg.length + ' windows from ' + new Set(K.see.bg.map(r => r.person)).size + ' people' +
+      (K.see.bg.length ? ' (' + Object.entries(srcs).map(([k, v]) => k + ' ' + v).join(', ') + ')' : '') + '.' + (K.see.model && K.see.model.calib ? ' Calibration slope ' + K.see.model.calib.a1.toFixed(2) + ', continuity ' + (K.see.model.ccalib ? 'calibrated' : 'not yet') + '.' : '');
     // v44 turned this warning into a mild note, as 'overstated'. It was right: the one other person tested on a phone other
     // than the background's was signed in by the holding model (30 Nov 2026).
-    const others = new Set(bg.filter(r => r.src === 'this phone').map(r => r.person)).size;
-    const oth = history.filter(h => h.holder === 'other' && h.n > 0), letIn = oth.filter(h => h.wouldIn).length;
-    const few = bg.length > 0 && !!model && others < WARN_OTHERS;
+    const others = new Set(K.see.bg.filter(r => r.src === 'this phone').map(r => r.person)).size;
+    const oth = K.see.history.filter(h => h.holder === 'other' && h.n > 0), letIn = oth.filter(h => h.wouldIn).length;
+    const few = K.see.bg.length > 0 && !!K.see.model && others < WARN_OTHERS;
     ui.warn.textContent = (few ? (others ? 'Only ' + others + ' other ' + (others === 1 ? 'person has' : 'people have') : 'Nobody else has') + ' been tested on this phone. The background people were recorded on other phones, so how often your models would let someone else in is not known. ' : '') +
       (letIn ? 'Your models would have signed in someone else on ' + letIn + ' of the last ' + oth.length + ' pickups by other people. ' : '') +
       (few || letIn ? 'Where it matters, set After a put-down to Strong unlock every pickup, and test with more people (Someone else).' : '');
-    ui.occCsv.disabled = !history.length;
+    ui.occCsv.disabled = !K.see.history.length;
   }
   function renderTable() {
     const t = ms => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    ui.occBody.innerHTML = history.slice(0, 30).map(h => '<tr><td>' + t(h.start) + (h.verified ? ' ✓' : '') + '</td><td>' + Math.round(h.held) + '</td><td>' + h.n + '</td><td>' +
+    ui.occBody.innerHTML = K.see.history.slice(0, 30).map(h => '<tr><td>' + t(h.start) + (h.verified ? ' ✓' : '') + '</td><td>' + Math.round(h.held) + '</td><td>' + h.n + '</td><td>' +
       (h.holder === 'owner' ? 'owner' : h.person.replace('other:', '')) + '</td><td>' + (h.out || '') + '</td><td>' + fmt(h.hold) + '</td><td>' + fmt(h.cont) + '</td><td>' + fmt(h.fused) + '</td><td>' + fmt(h.chain) + '</td></tr>').join('');
   }
 
@@ -2497,13 +2711,13 @@
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   function saveWindows() {
     const head = ['version', 'i0', 't_s', 'wall_ms', 'occasion', 'chain', 'context', 'eligible', 'holder', 'person', 'phone', 'scene', 'verified', 'enrolled',
-      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'like_pct', 'unlike', 'session', 'session_why', 'vote_hold', 'vote_cont', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)];
-    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
+      'hold_score', 'hold_llr', 'cont_score', 'cont_llr', 'fused_llr', 'chain_llr', 'fam_dist', 'fam_thr', 'walk', 'walk_turn', 'gait_score', 'gait_llr', 'over_ceiling', 'like_dist', 'like_pct', 'unlike', 'session', 'session_why', 'vote_hold', 'vote_cont', ...Array.from({ length: K.see.FEAT.N }, (_, i) => 'f' + i)];
+    download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_windows_' + stamp() + '.csv', [head.join(','), ...K.see.winLog.map(r => [VERSION, r.i0, r.t.toFixed(3), r.wall, r.occ, r.chain, r.ctx, r.elig ? 1 : 0,
       r.holder, r.person, phoneId, r.scene || '', r.verified ? 1 : 0, r.enrolled ? 1 : 0, num(r.hs), num(r.hold), num(r.cs), num(r.cont), num(r.fused), num(r.chainLLR), num(r.fam), num(r.famThr), r.walk ? 1 : 0, num(r.turn), num(r.gs), num(r.gait), r.ceil ? 1 : 0, num(r.lk), r.lp == null ? '' : Math.round(r.lp), r.unlike ? 1 : 0, r.sess || '', (r.why || '').replace(/,/g, ';'), r.vh || '', r.vc || '', ...Array.from(r.f, v => v.toPrecision(7))].join(','))]);
   }
   // swipe-detector training recordings: the 100 Hz stream the detector sees, labelled by whether a finger was on the
   // screen. Touch is used ONLY to label these files for training (as H-MOG was labelled), never for identification.
-  const REC100_MAX = 180000, rec100 = [], touchSpans = []; let touchOpen = null;
+  const touchSpans = []; let touchOpen = null;
   const onTouch = e => {
     const t = e.timeStamp / 1000;
     if (e.type === 'touchstart' && touchOpen === null) touchOpen = t;
@@ -2512,23 +2726,38 @@
   for (const ev of ['touchstart', 'touchend', 'touchcancel']) document.addEventListener(ev, onTouch, { passive: true, capture: true });
   function saveMotion100() {
     const spans = touchSpans.concat(touchOpen !== null ? [[touchOpen, Infinity]] : []); let j = 0;
-    const rows = rec100.map(r => { while (j < spans.length && spans[j][1] < r[0]) j++; const touching = j < spans.length && spans[j][0] <= r[0] ? 1 : 0;
+    const rows = K.see.rec100.map(r => { while (j < spans.length && spans[j][1] < r[0]) j++; const touching = j < spans.length && spans[j][0] <= r[0] ? 1 : 0;
       return [r[0].toFixed(3), ...r.slice(1, 7).map(v => v.toPrecision(6)), r[7], r[8], touching].join(','); });
     download('identity_v' + VERSION + '_motion100_' + stamp() + '.csv', ['t_s,ax,ay,az,gx,gy,gz,context,reading,touching', ...rows]);
   }
   function saveSamples() {
     download('identity_v' + VERSION + (CONTRIB ? '_contrib_' + (contribCode || 'GUEST') : '') + '_samples_' + stamp() + '.csv', ['i,t_s,ax,ay,az,gx,gy,gz,context,wall_ms,holder,person,phone,scene',
-      ...samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], Math.round(s[9]), s[10], String(s[11]).replace(/,/g, ';'), phoneId, s[12] || ''].join(','))]);
+      ...K.see.samples.map(s => [s[0], s[1].toFixed(3), ...s.slice(2, 8).map(v => v.toPrecision(7)), s[8], Math.round(s[9]), s[10], String(s[11]).replace(/,/g, ';'), phoneId, s[12] || ''].join(','))]);
   }
   function saveOccasions() {
     download('identity_v' + VERSION + '_pickups_' + stamp() + '.csv', ['start_ms,occasion,held_s,windows,holder,person,verified,enrolled,hold_llr,cont_llr,fused_llr,chain_llr,swipes,swipe_llr,walk_windows,gait_llr,first_verdict,seconds_to_first_verdict,outcome,hold_z,track_n,track_z,ceiling_windows,unlike_windows,record_doubt,sign_outs',
-      ...history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe), h.walkWin || 0, num(h.gait), h.idVerdict || '', h.idS != null ? h.idS : '', (h.out || '').replace(/,/g, ';'), num(h.holdZ), h.trackN || 0, num(h.trackZ), h.ceilN || 0, h.unlikeN || 0, h.recDoubt ? 1 : 0, (h.outs || '').replace(/,/g, ';')].join(','))]);
+      ...K.see.history.map(h => [h.start, h.id, Math.round(h.held), h.n, h.holder, h.person, h.verified ? 1 : 0, h.enrolled, num(h.hold), num(h.cont), num(h.fused), num(h.chain), h.swipes || 0, num(h.swipe), h.walkWin || 0, num(h.gait), h.idVerdict || '', h.idS != null ? h.idS : '', (h.out || '').replace(/,/g, ';'), num(h.holdZ), h.trackN || 0, num(h.trackZ), h.ceilN || 0, h.unlikeN || 0, h.recDoubt ? 1 : 0, (h.outs || '').replace(/,/g, ';')].join(','))]);
   }
 
   function saveSwipes() {   // one row per detected swipe or scroll: time, context, reading mode, detector peak, length, model score
     download('identity_v' + VERSION + '_swipes_' + stamp() + '.csv', ['wall_ms,onset_i100,occasion,context,reading,det_peak,dur_ms,verifier,rejected,holder,swipe_score,swipe_llr,top_feature,top_term,top_value,top_mean,top_sd,top_weight,max_abs_feature,bias',
-      ...swipeLog.map(r => [r.wall, r.o, r.occ, r.ctx, r.reading, r.pmax.toFixed(4), r.dur, r.vscore == null ? '' : r.vscore.toFixed(4), r.rejected ? 1 : 0, r.holder, num(r.score), num(r.llr), r.top ?? '', ...[r.tc, r.ftop, r.mutop, r.sdtop, r.wtop, r.fmax, r.b].map(v => v == null ? '' : v.toPrecision(6))].join(','))]);
+      ...K.see.swipeLog.map(r => [r.wall, r.o, r.occ, r.ctx, r.reading, r.pmax.toFixed(4), r.dur, r.vscore == null ? '' : r.vscore.toFixed(4), r.rejected ? 1 : 0, r.holder, num(r.score), num(r.llr), r.top ?? '', ...[r.tc, r.ftop, r.mutop, r.sdtop, r.wtop, r.fmax, r.b].map(v => v == null ? '' : v.toPrecision(6))].join(','))]);
   }
+
+  // ---------- v68: the page listens to the mixture ----------
+  host.on.change = () => render();
+  host.on.message = m => status(m);
+  host.on.evidence = (id, v) => fire(id, v);
+  host.on.live = () => { ui.cal.disabled = false; ui.unlock.disabled = !cred; ui.hand.disabled = false; };
+  host.on.calibration = s => { ui.cal.textContent = s == null ? 'Calibrated ✓' : 'Calibrating ' + s + ' of 15 s'; };
+  host.on.pickupEnd = ended => {
+    if (test) testPickupEnded(ended);
+    if (CONTRIB && ended.elig >= 8) contrib.holds++;   // a hold of 20 s or more of still windows counts
+    renderTable();
+  };
+  host.on.window = () => { ui.winCsv.disabled = false; ui.smpCsv.disabled = false; };
+  host.on.swipe = () => { ui.swCsv.disabled = false; };
+  host.on.quarantine = () => quarShow();
 
   // ---------- controls ----------
   async function start() {
@@ -2539,64 +2768,52 @@
       catch (err) { status('Motion access could not be requested. Open the page over HTTPS.'); return; }
     }
     if (!window.isSecureContext) { status('Not on HTTPS, so the browser will not deliver sensor data.'); return; }
-    running = true; measuring = true; intervals = []; lastEvT = null; gotEvents = false; prev = null; segBuf = null; restBlock = [];
-    ctxReset(); occ = null; chain = null; lastPutDown = null; surfaceSince = null; flatSince = null; restG = null; offSince = null;
-    window.addEventListener('devicemotion', onMotion);
+    running = true; K.begin();
+    window.addEventListener('devicemotion', K.onMotion);
     ui.start.textContent = 'Stop'; status('Measuring the sample rate.');
-    noEventTimer = setTimeout(() => { if (!gotEvents) status('No motion data is arriving. Check HTTPS and motion access.'); }, 3000);
+    noEventTimer = setTimeout(() => { if (!K.see.gotEvents) status('No motion data is arriving. Check HTTPS and motion access.'); }, 3000);
     try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (err) {}
     render();
   }
   function stop() {
-    breakStream();
-    running = false; measuring = false;
-    window.removeEventListener('devicemotion', onMotion); clearTimeout(noEventTimer);
+    K.end();
+    running = false;
+    window.removeEventListener('devicemotion', K.onMotion); clearTimeout(noEventTimer);
     ui.start.textContent = 'Start'; ui.unlock.disabled = true; ui.hand.disabled = true; ui.cal.disabled = true;
-    DB.set('calib', calib);
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     status('Stopped.'); render();
   }
   ui.start.addEventListener('click', start);
   ui.unlock.addEventListener('click', strongUnlock);
-  ui.hand.addEventListener('click', () => { breakStream('handed over'); render(); });
+  ui.hand.addEventListener('click', () => { K.breakStream('handed over'); render(); });
   ui.testBtn.addEventListener('click', () => test ? stopTest('Test stopped.') : startTest('me'));
   document.getElementById('testOtherBtn').addEventListener('click', () => { if (!test) startTest('other'); });
   ui.testCsv.addEventListener('click', saveTest);
   readerSetup();
   ui.tapStart.addEventListener('click', () => { if (!running) start(); });
-  ui.hOwner.addEventListener('click', () => { if (holder !== 'owner') { holder = 'owner'; breakStream('holder changed'); } render(); });
-  ui.hOther.addEventListener('click', () => { if (holder !== 'other') { holder = 'other'; breakStream('holder changed'); } render(); });
-  ui.cal.addEventListener('click', () => { calMode = true; calStartN = calib.restS.length; ui.cal.textContent = 'Calibrating 0 of 15 s';
+  ui.hOwner.addEventListener('click', () => { if (holder !== 'owner') { holder = 'owner'; K.breakStream('holder changed'); } render(); });
+  ui.hOther.addEventListener('click', () => { if (holder !== 'other') { holder = 'other'; K.breakStream('holder changed'); } render(); });
+  ui.cal.addEventListener('click', () => { K.calibrate(); ui.cal.textContent = 'Calibrating 0 of 15 s';
     status('Lay the phone flat on a table, screen up, and leave it for 15 s. The button counts the still seconds.'); });
   ui.reg.addEventListener('click', register);
   ui.bg.addEventListener('click', () => ui.bgFile.click());
   ui.bgFile.addEventListener('change', () => { importFiles([...ui.bgFile.files]).catch(err => status('Import failed: ' + err.message)); ui.bgFile.value = ''; });
-  ui.train.addEventListener('click', () => train(true));
-  // v51: take back what was learned lately (a pickup that should not have taught: a phone propped up after an unlock, a car)
-  async function forgetSince(cut) {
-    const n0 = owner.length, w0 = ownerWalk.length;
-    owner = owner.filter(r => r.t < cut); ownerWalk = ownerWalk.filter(r => r.t < cut);
-    await DB.deleteWins(r => (r.kind === 'owner' || r.kind === 'owner_walk') && r.t >= cut);
-    const gone = n0 - owner.length, goneW = w0 - ownerWalk.length;
-    quarDays = quarDays.filter(d => owner.some(r => dayIdx(r.t) === d)); DB.set('quarDays', quarDays); quarShow();
-    if (gone || goneW) { holdPrepare(); likePrepare(); render(); train(false); }
-    return { holding: gone, walking: goneW, left: owner.length };
-  }
+  ui.train.addEventListener('click', () => K.train(true));
   document.getElementById('forgetBtn').addEventListener('click', async () => {
     const h = parseFloat(prompt('Forget what your holding and walking models learned in the last how many hours? (Other people recorded on this phone are kept.)', '2'));
     if (!(h > 0)) return;
-    const cut = nowMs() - h * 3600e3, n = owner.filter(r => r.t >= cut).length + ownerWalk.filter(r => r.t >= cut).length;
+    const cut = K.see.nowMs() - h * 3600e3, n = K.see.owner.filter(r => r.t >= cut).length + K.see.ownerWalk.filter(r => r.t >= cut).length;
     if (!n) { status('Nothing was learned in the last ' + h + ' h.'); return; }
     if (!confirm('Forget ' + n + ' windows learned since ' + new Date(cut).toTimeString().slice(0, 5) + '? The model is trained again without them.')) return;
-    const r = await forgetSince(cut); status('Forgot ' + (r.holding + r.walking) + ' windows; ' + r.left + ' holding windows are left. Training again.');
+    const r = await K.forgetSince(cut); status('Forgot ' + (r.holding + r.walking) + ' windows; ' + r.left + ' holding windows are left. Training again.');
   });
   const quarBtn = document.getElementById('quarBtn');
-  const quarShow = () => { quarBtn.disabled = !quarDays.length; quarBtn.textContent = quarDays.length ? quarDays.length + ' day' + (quarDays.length > 1 ? 's' : '') + ' of learning set aside: use ' + (quarDays.length > 1 ? 'them' : 'it') : 'No days set aside'; };
-  quarBtn.addEventListener('click', async () => { if (!quarDays.length || !confirm('Train on the set-aside day' + (quarDays.length > 1 ? 's' : '') + ' as well? The new model is adopted whatever the check says.')) return; quarDays = []; await DB.set('quarDays', quarDays); quarShow(); train(true); });
+  const quarShow = () => { quarBtn.disabled = !K.see.quarDays.length; quarBtn.textContent = K.see.quarDays.length ? K.see.quarDays.length + ' day' + (K.see.quarDays.length > 1 ? 's' : '') + ' of learning set aside: use ' + (K.see.quarDays.length > 1 ? 'them' : 'it') : 'No days set aside'; };
+  quarBtn.addEventListener('click', async () => { if (!K.see.quarDays.length || !confirm('Train on the set-aside day' + (K.see.quarDays.length > 1 ? 's' : '') + ' as well? The new model is adopted whatever the check says.')) return; await K.useSetAside(); });
   quarShow();
   const noHandBtn = document.getElementById('noHandBtn');
-  const noHandShow = () => { noHandBtn.textContent = 'No-hand rule: ' + (noHandOn ? 'on (experimental)' : 'off'); };
-  noHandBtn.addEventListener('click', () => { noHandOn = !noHandOn; DB.set('noHand', noHandOn); noHandShow(); });
+  const noHandShow = () => { noHandBtn.textContent = 'No-hand rule: ' + (K.noHandOn ? 'on (experimental)' : 'off'); };
+  noHandBtn.addEventListener('click', () => { K.noHandOn = !K.noHandOn; DB.set('noHand', K.noHandOn); noHandShow(); });
   noHandShow();
   // v60: a mark on the recording that touches nothing else. Three recordings of 2 Dec 2026 were saved under the wrong labels
   // because the only way to tag a stretch was to change the holder, which also changes what is stored and learned.
@@ -2613,24 +2830,24 @@
     // v64: the session state and the unlock, where the eyes and thumbs are during a use test. Scrolling up to the banner to
     // read the state changed the hold and, in Safari, starved the motion stream (recording of 6 Dec 2026).
     const us = document.getElementById('useState'), ub = document.getElementById('useUnlock'); ub.addEventListener('click', strongUnlock);
-    setInterval(() => { const s = Math.floor((Date.now() - actSince) / 1000); const nAct = mark.act ? owner.reduce((k, r) => k + (r.act === mark.act ? 1 : 0), 0) : 0;
-      document.getElementById('actClock').textContent = (mark.act ? mark.act + ' · ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + ' · ' + nAct + ' ' + mark.act + ' windows learned in all' : 'no activity marked') + (occ ? ' · this pickup taught ' + occ.enrolled + ' window' + (occ.enrolled === 1 ? '' : 's') : '');
-      const st = !running ? '' : !occ ? 'none' : session.state, ago = occ && session.lastFor ? Math.max(0, Math.round((nowMs() - session.lastFor) / 1000)) : null;
+    setInterval(() => { const s = Math.floor((Date.now() - actSince) / 1000); const nAct = mark.act ? K.see.owner.reduce((k, r) => k + (r.act === mark.act ? 1 : 0), 0) : 0;
+      document.getElementById('actClock').textContent = (mark.act ? mark.act + ' · ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + ' · ' + nAct + ' ' + mark.act + ' windows learned in all' : 'no activity marked') + (K.see.occ ? ' · this pickup taught ' + K.see.occ.enrolled + ' window' + (K.see.occ.enrolled === 1 ? '' : 's') : '');
+      const st = !running ? '' : !K.see.occ ? 'none' : K.see.session.state, ago = K.see.occ && K.see.session.lastFor ? Math.max(0, Math.round((K.see.nowMs() - K.see.session.lastFor) / 1000)) : null;
       us.className = st === 'none' ? '' : st; ub.disabled = ui.unlock.disabled;
-      us.innerHTML = !running ? 'not running' : st === 'none' ? 'no pickup' : st === 'in' ? 'Signed in<small>by ' + (session.by || 'the models') + '</small>'
-        : st === 'check' ? 'Checking<small>something changed' + (ago != null ? ' · ' + ago + ' s since last confirmed' : '') + '</small>' : 'Signed out<small>' + (session.why || 'tap Strong unlock') + '</small>'; }, 500); }
+      us.innerHTML = !running ? 'not running' : st === 'none' ? 'no pickup' : st === 'in' ? 'Signed in<small>by ' + (K.see.session.by || 'the models') + '</small>'
+        : st === 'check' ? 'Checking<small>something changed' + (ago != null ? ' · ' + ago + ' s since last confirmed' : '') + '</small>' : 'Signed out<small>' + (K.see.session.why || 'tap Strong unlock') + '</small>'; }, 500); }
   const likeBtn = document.getElementById('likeBtn');
-  const likeShow = () => { likeBtn.textContent = 'Likeliness expert: ' + (likeOn ? 'on (experimental)' : 'off'); };
-  likeBtn.addEventListener('click', () => { likeOn = !likeOn; DB.set('likeOn', likeOn); likeShow(); likePrepare(); render(); });
+  const likeShow = () => { likeBtn.textContent = 'Likeliness expert: ' + (K.likeOn ? 'on (experimental)' : 'off'); };
+  likeBtn.addEventListener('click', () => { K.likeOn = !K.likeOn; DB.set('likeOn', K.likeOn); likeShow(); K.likePrepare(); render(); });
   likeShow();
   const recBtn = document.getElementById('recBtn');
-  const recShow = () => { recBtn.textContent = 'Pickup record vote: ' + (recOn ? 'on (experimental)' : 'off'); };
-  recBtn.addEventListener('click', () => { recOn = !recOn; DB.set('recOn', recOn); recShow(); render(); });
+  const recShow = () => { recBtn.textContent = 'Pickup record vote: ' + (K.recOn ? 'on (experimental)' : 'off'); };
+  recBtn.addEventListener('click', () => { K.recOn = !K.recOn; DB.set('recOn', K.recOn); recShow(); render(); });
   recShow();
   const policyBtn = document.getElementById('policyBtn');
-  const policyShow = () => { policyBtn.textContent = 'After a put-down: ' + (policy === 'models' ? 'models decide (experimental)' : 'Strong unlock every pickup'); };
-  policyBtn.addEventListener('click', () => { policy = policy === 'models' ? 'unlock' : 'models'; DB.set('policy', policy); policyShow();
-    status(policy === 'models' ? 'After a put-down your models judge each pickup and sign you in when they recognise you (within 12 h of a Strong unlock). Experimental: they have not been shown to keep another person out.' : 'Every pickup now needs a Strong unlock.'); });
+  const policyShow = () => { policyBtn.textContent = 'After a put-down: ' + (K.policy === 'models' ? 'models decide (experimental)' : 'Strong unlock every pickup'); };
+  policyBtn.addEventListener('click', () => { K.policy = K.policy === 'models' ? 'unlock' : 'models'; DB.set('policy', K.policy); policyShow();
+    status(K.policy === 'models' ? 'After a put-down your models judge each pickup and sign you in when they recognise you (within 12 h of a Strong unlock). Experimental: they have not been shown to keep another person out.' : 'Every pickup now needs a Strong unlock.'); });
   ui.winCsv.addEventListener('click', saveWindows);
   ui.smpCsv.addEventListener('click', saveSamples);
   document.getElementById('m100CsvBtn').addEventListener('click', saveMotion100);
@@ -2638,33 +2855,31 @@
   // v54: everything the holding model is trained on from this phone (the owner's enrolled windows, and other people recorded
   // here), so a change to the training can be tried on the real thing before it goes live. Saved only when the button is tapped.
   document.getElementById('enrolCsvBtn').addEventListener('click', () => {
-    const head = ['kind', 'person', 'occasion', 't_ms', ...Array.from({ length: FEAT.N }, (_, i) => 'f' + i)].join(',');
+    const head = ['kind', 'person', 'occasion', 't_ms', ...Array.from({ length: K.see.FEAT.N }, (_, i) => 'f' + i)].join(',');
     const line = (kind, r) => [kind, r.person, r.occ, Math.round(r.t), ...Array.from(r.f, v => v.toPrecision(7))].join(',');
-    download('identity_v' + VERSION + '_enrolled_' + stamp() + '.csv', [head, ...owner.map(r => line('owner', r)), ...bg.filter(r => r.src === 'this phone').map(r => line('other', r))]);
+    download('identity_v' + VERSION + '_enrolled_' + stamp() + '.csv', [head, ...K.see.owner.map(r => line('owner', r)), ...K.see.bg.filter(r => r.src === 'this phone').map(r => line('other', r))]);
   });
   ui.swCsv.addEventListener('click', saveSwipes);
   ui.delOwner.addEventListener('click', async () => { if (!confirm('Delete your enrolled windows, the model and the pickup history from this phone?')) return;
-    await DB.deleteWins(r => r.kind === 'owner' || r.kind === 'owner_swipe' || r.kind === 'owner_walk'); owner = []; ownerSw = []; ownerWalk = []; swModel = null; gaitModel = null; await DB.set('swModel', null); await DB.set('gaitModel', null); model = null; history = []; await DB.set('model', null); await DB.set('history', []); renderTable(); render(); status('Owner data deleted.'); });
+    await K.forgetOwner(); renderTable(); render(); status('Owner data deleted.'); });
   ui.delBg.addEventListener('click', async () => { if (!confirm('Delete all background windows (including people recorded on this phone)?')) return;
-    await DB.deleteWins(r => r.kind === 'bg' || r.kind === 'bg_swipe' || r.kind === 'bg_walk'); bg = []; bgSw = []; bgWalk = []; render(); status('Background deleted.'); });
+    await K.forgetBackground(); render(); status('Background deleted.'); });
   // v60: one person recorded on this phone can be removed (a hold recorded under the wrong label stayed as a negative for good)
   document.getElementById('delPersonBtn').addEventListener('click', async () => {
     const here = r => r.src === 'this phone', cnt = {};
-    for (const r of bg) if (here(r)) cnt[r.person] = (cnt[r.person] || 0) + 1;
-    for (const r of [...bgSw, ...bgWalk]) if (here(r) && r.person) cnt[r.person] = cnt[r.person] || 0;
+    for (const r of K.see.bg) if (here(r)) cnt[r.person] = (cnt[r.person] || 0) + 1;
+    for (const r of [...K.see.bgSw, ...K.see.bgWalk]) if (here(r) && r.person) cnt[r.person] = cnt[r.person] || 0;
     const names = Object.keys(cnt); if (!names.length) { status('No one else has been recorded on this phone.'); return; }
     const pick = (prompt('People recorded on this phone (holding windows):\n' + names.map(n => n + ' (' + cnt[n] + ')').join('\n') + '\n\nType the name to remove, exactly as shown:', names[names.length - 1]) || '').trim();
     if (!pick) return;
     if (!(pick in cnt)) { status('No recorded person named "' + pick + '".'); return; }
     if (!confirm('Remove ' + pick + ' (' + cnt[pick] + ' holding windows) from this phone? Your model is then trained again without them.')) return;
-    const hit = r => here(r) && r.person === pick;
-    bg = bg.filter(r => !hit(r)); bgSw = bgSw.filter(r => !hit(r)); bgWalk = bgWalk.filter(r => !hit(r));
-    await DB.deleteWins(r => (r.kind === 'bg' || r.kind === 'bg_swipe' || r.kind === 'bg_walk') && r.src === 'this phone' && r.person === pick);
-    likePrepare(); render(); status('Removed ' + pick + '. Training again without them.'); train();
+    await K.forgetPerson(pick);
+    render(); status('Removed ' + pick + '. Training again without them.'); K.train();
   });
   document.addEventListener('visibilitychange', async () => {
-    if (!document.hidden && trainHidden) { trainHidden = false; train(false); }   // v60: the training put off while hidden
-    if (document.hidden && running) { breakStream('page hidden'); prev = null; }
+    if (!document.hidden) K.resume();   // v60: the training put off while hidden
+    if (document.hidden && running) K.pause('page hidden');
     else if (!document.hidden && running) { try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (err) {} }   // v52: the browser drops the screen wake lock whenever the page is hidden; without this the screen could lock during a hold after coming back
   });
   for (const el of [ui.ownerCode, ui.otherCode]) el.addEventListener('change', () => DB.set('codes', [ui.ownerCode.value, ui.otherCode.value]));
@@ -2692,80 +2907,44 @@
   (async () => {
     ui.ver.textContent = 'v' + VERSION;
     try {
-      const [c, cr, m, h, codes, wins, nm, sm, swm, gm, sv, bnr, pol, pm] = await Promise.all([DB.get('calib'), DB.get('cred'), DB.get('model'), DB.get('history'), DB.get('codes'), DB.allWins(), DB.get('name'), DB.get('swipeModels'), DB.get('swModel'), DB.get('gaitModel'), DB.get('swipeVerifier'), DB.get('bgNoiseRef'), DB.get('policy'), DB.get('pairModel')]);
-      policy = pol === 'models' ? 'models' : 'unlock'; policyShow();
-      if (await DB.get('noHand') === false) noHandOn = false; noHandShow();
-      if (await DB.get('likeOn') === false) likeOn = false; likeShow();
-      if (await DB.get('recOn') === false) recOn = false; recShow();
-      // v60: the last Strong unlock is remembered across a reload for the rest of its ANCHOR_KEEP_S. Until v59 it lived in the
-      // page only, so after every reload the models were not asked about any pickup until the next unlock, and the page sat
-      // at Locked beside 'looks like you' (seen on the phone, 2 Dec 2026). Not in the harness, whose clock is its own.
-      if (!HARNESS) { const a = await DB.get('anchorAt'); if (a && nowMs() - a >= 0 && nowMs() - a < ANCHOR_KEEP_S * 1000) session.anchorAt = a; }
+      const [cr, codes, nm] = await Promise.all([DB.get('cred'), DB.get('codes'), DB.get('name')]);
+      await K.restore();   // the mixture reads back its own: calibration, windows, models, settings
+      policyShow(); noHandShow(); likeShow(); recShow();
       phoneId = await DB.get('phoneId') || '';   // v57: made once per phone (not from Math.random: the harness's noise uses that)
       if (!phoneId) { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; phoneId = 'ph' + Array.from(crypto.getRandomValues(new Uint8Array(4)), b => A[b % 32]).join(''); DB.set('phoneId', phoneId); }
       { const pl = document.getElementById('phoneLbl'); if (pl) pl.textContent = phoneId; }
-      refused = await DB.get('refused') || null; quarDays = await DB.get('quarDays') || []; quarShow();
-      bgNoiseRef = bnr || null; swipeVerifier = sv || null; swipeModels = sm || null; swModel = swm || null; gaitModel = gm || null; if (swipeModels) startSwipeWorker();
       userName = CONTRIB ? '' : nm || '';
-      if (c) { calib = { ...calib, ...c }; if (!c.gmap) { calib.gmap = GMAP_DEFAULT; calib.gsign = 1; delete calib.gyroSign; DB.set('calib', calib); } }
-      cred = cr || null; model = m || null; history = h || [];
+      cred = cr || null;
       if (codes) { ui.ownerCode.value = codes[0]; ui.otherCode.value = codes[1]; }
-      for (const w of wins || []) ({ owner, bg, owner_swipe: ownerSw, bg_swipe: bgSw, owner_walk: ownerWalk, bg_walk: bgWalk })[w.kind || 'bg'].push(w);
-      ownerSw.sort((a, b) => a.t - b.t); ownerWalk.sort((a, b) => a.t - b.t);
-      owner.sort((a, b) => a.t - b.t);
-      // v24 noise matching: holding and walking windows made before it (yours, and others' recorded on this phone) no longer
-      // fit, so they and the models trained on them go; swipes are not noise-matched and stay
-      if ((await DB.get('featV')) !== FEAT_V) {
-        const had = owner.length + ownerWalk.length;
-        const old = r => r.kind === 'owner' || r.kind === 'owner_walk' || ((r.kind === 'bg' || r.kind === 'bg_walk') && r.src === 'this phone');
-        await DB.deleteWins(old);
-        owner = []; ownerWalk = []; bg = bg.filter(r => r.src !== 'this phone'); bgWalk = bgWalk.filter(r => r.src !== 'this phone');
-        model = null; gaitModel = null; await DB.set('model', null); await DB.set('gaitModel', null); await DB.set('featV', FEAT_V);
-        if (had) status('v24 matches this phone\'s sensor noise to the background, so the holding and walking enrolment was reset: do 3 pickups with Strong unlock again. Swipes are kept.');
-      }
-      if ((await DB.get('walkFeat')) !== 'walk1') {   // v44: walking has its own features; windows and models made with the holding features go
-        const had = ownerWalk.length + bgWalk.length;
-        await DB.deleteWins(r => r.kind === 'owner_walk' || r.kind === 'bg_walk'); ownerWalk = []; bgWalk = [];
-        gaitModel = null; await DB.set('gaitModel', null); await DB.set('walkFeat', 'walk1');
-        if (had) status('Walking now uses its own features: load identity_walk_background_hmog_v2.json (Setup) and walk straight after a Strong unlock to teach it again.');
-      }
-      // models trained before v23 could carry a runaway bias (the swipe model's was -1.4e10): drop them and retrain
-      const broken = x => x && !(Number.isFinite(x.b) && Math.abs(x.b) < 1000 && Array.from(x.w || []).every(v => Number.isFinite(v) && Math.abs(v) < 1000));
-      const dropped = [];
-      if (broken(model)) { model = null; DB.set('model', null); dropped.push('holding'); }
-      if (broken(swModel)) { swModel = null; DB.set('swModel', null); dropped.push('swipes'); }
-      if (broken(gaitModel)) { gaitModel = null; DB.set('gaitModel', null); dropped.push('walking'); }
-      if (dropped.length) { status('Broken ' + dropped.join(', ') + ' model dropped; retraining from your saved data.'); setTimeout(() => train(false), 500); }
-      holdPrepare(); likePrepare();
     } catch (err) { status('Storage unavailable: ' + err.message); }
     ui.signin.hidden = !!userName;
     renderTable(); render();
   })();
   if (HARNESS) window.__H = {
-    feed(evs) { for (const e of evs) { hClock = e.wall; onMotion(e); } },   // e: {wall, timeStamp, accelerationIncludingGravity, rotationRate, acceleration}
-    noise(sd6) { hNoise = sd6; noiseAdd = null; },
-    wins(noF) { return winLog.filter(r => r.elig).map(r => ({ t: r.t, wall: r.wall, occ: r.occ, hs: r.hs, cs: r.cs, holder: r.holder, enrolled: r.enrolled, f: noF ? null : Array.from(r.f) })); },
-    ccalib() { return model ? model.ccalib : null; },
-    diag() { render(); return ui.diag.textContent + ' | ' + ui.status.textContent + ' | bgNoiseRef ' + JSON.stringify(bgNoiseRef); },
-    verify() { sessionStart(); },
+    feed(evs) { for (const e of evs) K.motionAt(e.wall, e); },   // e: {wall, timeStamp, accelerationIncludingGravity, rotationRate, acceleration}
+    noise(sd6) { K.setNoise(sd6); },
+    wins(noF) { return K.see.winLog.filter(r => r.elig).map(r => ({ t: r.t, wall: r.wall, occ: r.occ, hs: r.hs, cs: r.cs, holder: r.holder, enrolled: r.enrolled, f: noF ? null : Array.from(r.f) })); },
+    ccalib() { return K.see.model ? K.see.model.ccalib : null; },
+    diag() { render(); return ui.diag.textContent + ' | ' + ui.status.textContent + ' | bgNoiseRef ' + JSON.stringify(K.see.bgNoiseRef); },
+    verify() { K.sessionStart(); },
     holder(h, code) { setHolder(h, code || null); },
-    history() { return history.slice(0, 60).map(h => ({ start: h.start, holder: h.holder, n: h.n, out: h.out, wouldIn: h.wouldIn, modelIn: h.modelIn, strong: h.strong, holdZ: h.holdZ, trackN: h.trackN, trackZ: h.trackZ, ceil: h.ceilN || 0 })); },
-    walkFeat(ch) { return { f: Array.from(WALK.features(ch)), turn: WALK.turn(ch) }; },
-    walk() { return { model: !!gaitModel, nOwner: ownerWalk.length, bg: bgWalk.length, gait: occ ? occ.gait : null, seen: occ ? occ.gSeen : 0 }; },
-    policy(p) { policy = p; },
-    forget(cut) { return forgetSince(cut); },
-    record(on) { recOn = !!on; return recReady() ? holdNorm.bar : null; },
-    rec() { return { on: recOn, bar: holdNorm ? holdNorm.bar : null, oof: model && model.oof ? model.oof.length : 0, doubt: occ ? occ.recDoubt : null, track: track.z.slice() }; },
-    likely(on) { likeOn = !!on; likePrepare(); return !!like; },
-    like() { return { on: likeOn, ready: !!like, lim: like ? like.lim : null, n: like ? like.n : 0, nOcc: like ? like.nOcc : 0, unlike: occ ? occ.unlike : null, dist: occ && occ.lkHist.length ? likeMed(occ.lkHist) : null, pct: like && occ && occ.lkHist.length ? likePct(like, likeMed(occ.lkHist)) : null }; },
-    nohand() { return { on: noHandOn, flag: noHand, share: nhEma, ratio: ema.a412S > 1e-9 ? Math.sqrt(ema.g412S / ema.a412S) : null, slow: Math.sqrt(ema.gSlow) }; },
-    sess() { return { state: session.state, why: session.why, votes: session.votes, log: sessLog.slice(-50) }; },
+    history() { return K.see.history.slice(0, 60).map(h => ({ start: h.start, holder: h.holder, n: h.n, out: h.out, wouldIn: h.wouldIn, modelIn: h.modelIn, strong: h.strong, holdZ: h.holdZ, trackN: h.trackN, trackZ: h.trackZ, ceil: h.ceilN || 0 })); },
+    walkFeat(ch) { return { f: Array.from(K.see.WALK.features(ch)), turn: K.see.WALK.turn(ch) }; },
+    walk() { return { model: !!K.see.gaitModel, nOwner: K.see.ownerWalk.length, bg: K.see.bgWalk.length, gait: K.see.occ ? K.see.occ.gait : null, seen: K.see.occ ? K.see.occ.gSeen : 0 }; },
+    policy(p) { K.policy = p; },
+    forget(cut) { return K.forgetSince(cut); },
+    record(on) { K.recOn = !!on; return K.see.recReady() ? K.see.holdNorm.bar : null; },
+    rec() { return { on: K.recOn, bar: K.see.holdNorm ? K.see.holdNorm.bar : null, oof: K.see.model && K.see.model.oof ? K.see.model.oof.length : 0, doubt: K.see.occ ? K.see.occ.recDoubt : null, track: K.see.track.z.slice() }; },
+    likely(on) { K.likeOn = !!on; K.likePrepare(); return !!K.see.like; },
+    like() { return { on: K.likeOn, ready: !!K.see.like, lim: K.see.like ? K.see.like.lim : null, n: K.see.like ? K.see.like.n : 0, nOcc: K.see.like ? K.see.like.nOcc : 0, unlike: K.see.occ ? K.see.occ.unlike : null, dist: K.see.occ && K.see.occ.lkHist.length ? K.see.likeMed(K.see.occ.lkHist) : null, pct: K.see.like && K.see.occ && K.see.occ.lkHist.length ? K.see.likePct(K.see.like, K.see.likeMed(K.see.occ.lkHist)) : null }; },
+    nohand() { return { on: K.noHandOn, flag: K.see.noHand, share: K.see.nhEma, ratio: K.see.ema.a412S > 1e-9 ? Math.sqrt(K.see.ema.g412S / K.see.ema.a412S) : null, slow: Math.sqrt(K.see.ema.gSlow) }; },
+    sess() { return { state: K.see.session.state, why: K.see.session.why, votes: K.see.session.votes, log: K.see.sessLog.slice(-50) }; },
     async importUrl(url, name) { const t = await (await fetch(url)).text(); await importFiles([new File([t], name)]); },
     state() {
       render();
-      return { ...lastVerdict, occ: occ ? occ.id : null, ctx, model: !!model, training, nOwner: owner.length, nOcc: groupOcc(owner).length,
-        sess: session.state, pend: !!occ && session.state === 'out' && !occ.pickDone, busy: snapBusy > 0, hold: occ ? occ.hold : null, cont: occ ? occ.cont : null, gait: occ ? occ.gait : null, carry: occ ? occ.carry : null,
-        elig: occ ? occ.elig : 0, n: occ ? occ.n : 0, refusedN, quar: quarDays.length, eer4: model ? model.eer4 : null, ownPass4: model ? model.ownPass4 : null, calib: model ? model.calib : null, calOcc: model ? model.calOcc : null, bg: bg.length, rest: calib.restS.length, running, measuring };
+      return { ...lastVerdict, occ: K.see.occ ? K.see.occ.id : null, ctx: K.see.ctx, model: !!K.see.model, training: K.see.training, nOwner: K.see.owner.length, nOcc: K.see.groupOcc(K.see.owner).length,
+        sess: K.see.session.state, pend: !!K.see.occ && K.see.session.state === 'out' && !K.see.occ.pickDone, busy: K.see.snapBusy > 0, hold: K.see.occ ? K.see.occ.hold : null, cont: K.see.occ ? K.see.occ.cont : null, gait: K.see.occ ? K.see.occ.gait : null, carry: K.see.occ ? K.see.occ.carry : null,
+        elig: K.see.occ ? K.see.occ.elig : 0, n: K.see.occ ? K.see.occ.n : 0, refusedN: K.see.refusedN, quar: K.see.quarDays.length, eer4: K.see.model ? K.see.model.eer4 : null, ownPass4: K.see.model ? K.see.model.ownPass4 : null, calib: K.see.model ? K.see.model.calib : null, calOcc: K.see.model ? K.see.model.calOcc : null, bg: K.see.bg.length, rest: K.see.calib.restS.length, running, measuring: K.see.measuring };
     },
   };
 })();
