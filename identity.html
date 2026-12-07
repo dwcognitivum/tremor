@@ -82,7 +82,8 @@
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--rule); flex: none; }
   .moe.live .dot { background: var(--good); animation: beat 0.9s ease-in-out infinite; }
   @keyframes beat { 50% { transform: scale(1.5); opacity: 0.5; } }
-  .experts4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .experts4 { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }   /* v67: the two that vote on top, the three that do not underneath */
+  .experts4 .node { grid-column: span 2; } .experts4 .node.vote { grid-column: span 3; }
   .node.ex.like { margin-top: 6px; }
   .node.ex.like .mini::after { left: var(--at, 20%); }   /* the mark where likeliness starts to doubt */
   .node.ex .v { font-size: 15px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
@@ -203,10 +204,11 @@
   </div>
   <span class="route" id="moeRoute"></span>
   <div class="experts4">
-    <div class="node ex" id="exHold"><b>Holding</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
-    <div class="node ex" id="exCont"><b>Continuity</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
+    <div class="node ex vote" id="exHold"><b>Holding</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
+    <div class="node ex vote" id="exCont"><b>Continuity</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
     <div class="node ex" id="exSwipe"><b>Swipes</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
     <div class="node ex" id="exWalk"><b>Walking</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
+    <div class="node ex off" id="exType"><b>Typing</b><span class="v">·</span><span class="s">tested offline</span><div class="mini"><i></i></div></div>
   </div>
   <div class="node ex like" id="exLike"><b>Likeliness</b><span class="v"></span><span class="s"></span><div class="mini"><i></i></div></div>
   <div class="moe-bottom"><span class="arrow">▼</span>
@@ -332,7 +334,7 @@
 
 <script>
 (() => {
-  const VERSION = 66;
+  const VERSION = 67;   // v67: a Typing tile in the mixture diagram (tested offline, no expert on the page); nothing else changed
   const PAGE_SRC = document.currentScript ? document.currentScript.textContent : '';   // the swipe worker is built from parts of it
   const IOS = /iP(hone|ad|od)/.test(navigator.userAgent);   // iOS reports gravity with the opposite sign to the spec
 
